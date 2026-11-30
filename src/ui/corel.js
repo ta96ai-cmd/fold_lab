@@ -8,13 +8,21 @@ import {
   translateShape, scaleShape, rotateShape, mapShape, normalize, cleanNodes, rectNodes, ellipseNodes, polygonNodes,
   rdp, smoothNodes, filletShape, splitSegment, deleteNode, breakAtNode, joinNodes, segToLine, segToCurve, setNodeType,
   moveHandle, moveNode, reverseNodes, knifeShape, virtualSegmentDelete, alignDelta, distributeDeltas, dimGeom, dimSVG,
-  importSVG, importDXF, buildDXF, buildSVG, segDist, isText, isPath, textCorners, textSVG,
+  importSVG, importDXF, buildDXF, buildSVG, segDist, isText, isPath, textCorners, textSVG, segPolys,
 } from '../corel/core.js';
 import { weld, trim, intersect, contour, erase, joinCurves } from '../corel/shaping.js';
 import { saveDoc, listDocs, getDoc, deleteDoc } from '../corel/store.js';
 import { createPreview } from '../corel/preview3d.js';
 
 const STORE_KEY = 'foldlab.corel.v2';
+const QUICK_START = `<ol><li><b>Bring in a dieline:</b> in CorelDRAW X7 use File → Publish to PDF, then here File → Import (Ctrl+I).</li><li><b>Ungroup</b> it (Ctrl+U), then set lines to Cut / Crease / Perf / Bleed with the C / C / P / B buttons at the top of the palette.</li>
+<li><b>Edit</b> with the Pick tool (Space), Shape tool (F10), Knife, Virtual segment delete and the Eraser.</li><li><b>Check the box</b> in the Live 3D preview at the top right, or press Fold in 3D.</li>
+<li><b>Save</b> (Ctrl+S) and send it out: Export SVG / DXF, or File → Publish to PDF.</li></ol>`;
+const WHATS_NEW = `<ul><li>CorelDRAW X7 menus: File, Edit, View, Layout, Object, Effects, Bitmaps, Text, Table, Tools, Window, Help — with submenus and the same shortcuts.</li>
+<li>Publish to PDF and Print at true page size.</li><li>View modes: Simple Wireframe, Wireframe, Draft, Normal, Enhanced; Full-screen Preview (F9).</li>
+<li>Copy Properties From, Clone, Repeat (Ctrl+R), Undo Manager, Reverse Order, Front/Back Minus, Create Boundary, Convert Outline to Object (Ctrl+Shift+Q).</li>
+<li>Object Properties (Alt+Enter), Options (Ctrl+J), Document Properties, Text Statistics, Find and Replace, Change Case.</li>
+<li>Show or hide toolbars, dockers and the palette from the Window menu.</li></ul>`;
 const DOCK_KEY = 'foldlab.corel.docks';
 const PREF_KEY = 'foldlab.corel.prefs';
 const ALIGN = '#ec4899';
@@ -83,14 +91,43 @@ const TOOL_HINTS = {
   text: 'Click to type · Enter to finish · click a text to edit it',
 };
 
+const NA = (label, key = '') => ({ na: label, key });
+const SUB = (label, items) => ({ sub: label, items });
+const DOCKS = [['preview', 'Live 3D Preview'], ['file', 'Dieline File'], ['objects', 'Object Manager'], ['transform', 'Transformations'], ['align', 'Align and Distribute'], ['shaping', 'Shaping'],
+  ['join', 'Join Curves'], ['contour', 'Contour'], ['fillet', 'Fillet / Scallop / Chamfer'], ['step', 'Step and Repeat'], ['info', 'Dieline Info']];
+// Same menus as CorelDRAW X7. Items Fold Lab cannot do are shown greyed out, as CorelDRAW does for unavailable commands.
 const MENUS = [
-  ['file', 'File', ['new', 'open', 'recent', '-', 'save', 'saveAs', 'saveFile', '-', 'import', 'exportSvg', 'exportDxf', '-', 'fold']],
-  ['edit', 'Edit', ['undo', 'redo', '-', 'cut', 'copy', 'paste', 'delete', '-', 'duplicate', 'stepRepeat', '-', 'selectAll', 'selectAllNodes']],
-  ['view', 'View', ['zoomPage', 'zoomAll', 'zoomSel', 'zoomOut', 'zoom100', '-', 'toggleRulers', 'toggleGrid', 'toggleGuides', 'toggleAlign', 'togglePage', 'toggle3d', '-', 'snapGrid', 'snapGuides', 'snapObjects', 'snapPage', '-', 'clearGuides']],
-  ['arrange', 'Arrange', ['transform', 'alignDock', '-', 'alignLeft', 'alignRight', 'alignTop', 'alignBottom', 'alignCx', 'alignCy', 'alignPage', '-', 'toFront', 'toBack', 'forward', 'backward', '-',
-    'group', 'ungroup', 'ungroupAll', 'combine', 'breakApart', '-', 'mirrorH', 'mirrorV', '-', 'weld', 'trim', 'intersect', 'shapingDock', '-', 'joinCurvesDock', 'closePath', '-', 'lockObj', 'unlockAll']],
-  ['effects', 'Effects', ['contourDock', 'filletDock', '-', 'bleed3']],
-  ['help', 'Help', ['shortcuts']],
+  ['file', 'File', ['new', NA('New from Template…'), 'open', SUB('Open Recent', ['recent']), '-', 'close', 'closeAll', '-', 'save', 'saveAs', NA('Save as Template…'), 'revert', '-',
+    NA('Acquire Image'), NA('Search Content'), 'import', 'exportSvg', SUB('Export For', ['exportSvg', 'exportDxf', 'publishPdf', 'saveFile']), SUB('Send To', ['fold']), '-',
+    'publishPdf', NA('Publish Page to ConceptShare…'), '-', 'print', NA('Print Merge'), 'printPreview', NA('Collect For Output…'), '-', 'docProps', '-', 'exit']],
+  ['edit', 'Edit', ['undo', 'redo', 'repeat', 'undoManager', '-', 'cut', 'copy', 'paste', NA('Paste Special…'), 'delete', '-', 'duplicate', 'clone', 'copyProps', 'stepRepeat', '-',
+    SUB('Select All', ['selAllObjects', 'selAllText', 'selectAllNodes']), SUB('Find and Replace', ['find_cut', 'find_crease', 'find_perf', 'find_bleed', '-', 'findText', 'replaceText'])]],
+  ['view', 'View', ['vmSimple', 'vmWire', 'vmDraft', 'vmNormal', 'vmEnhanced', NA('Pixels'), '-', NA('Simulate Overprints'), NA('Rasterize Complex Effects'), NA('Proof Colors'), '-',
+    'fullscreen', 'previewSel', NA('Page Sorter View'), NA('View Manager', 'Ctrl+F2'), '-', SUB('Page', ['showPage', 'pageFit', 'switchOrient']), SUB('Grid', ['toggleGrid', NA('Pixel Grid'), NA('Baseline Grid')]),
+    'toggleRulers', 'toggleGuides', 'toggleAlign', 'toggleDyn', '-', SUB('Snap To', ['snapGrid', 'snapGuides', 'snapObjects', 'snapPage']),
+    SUB('Zoom', ['zoomIn', 'zoomOut', 'zoomSel', 'zoomAll', 'zoomPage', 'zoom100']), '-', 'togglePage', 'toggle3d', 'clearGuides']],
+  ['layout', 'Layout', [NA('Insert Page…'), NA('Duplicate Page…'), NA('Rename Page…'), NA('Delete Page…'), NA('Go to Page…'), 'switchOrient', '-', 'pageSetup', NA('Page Background…')]],
+  ['object', 'Object', [NA('Insert Barcode…'), NA('Insert QR Code'), NA('Validate Barcode'), '-', NA('Insert New Object…'), NA('Links…'), '-', NA('Symbol'), NA('PowerClip'), '-',
+    SUB('Transformations', ['tfPos', 'tfRot', 'tfScale', 'tfSize', NA('Clear Transformations')]),
+    SUB('Align and Distribute', ['alignLeft', 'alignRight', 'alignTop', 'alignBottom', 'alignCx', 'alignCy', '-', 'alignPage', '-', 'distCx', 'distGx', 'distCy', 'distGy', '-', 'alignDock']),
+    SUB('Order', ['toFront', 'toBack', 'forward', 'backward', '-', 'reverseOrder']), '-', 'combine', 'breakApart', '-',
+    SUB('Group', ['group', 'ungroup', 'ungroupAll']), SUB('Lock', ['lockObj', 'unlockAll']),
+    SUB('Shaping', ['weld', 'trim', 'intersect', '-', 'frontMinusBack', 'backMinusFront', 'createBoundary', '-', 'shapingDock']), '-',
+    'convertCurves', 'convertOutline', 'joinCurvesDock', 'closePath', '-', 'mirrorH', 'mirrorV', '-', NA('Overprint Fill'), NA('Overprint Outline'), NA('Object Hinting'), '-', 'objProps', 'objectManager']],
+  ['effects', 'Effects', [NA('Adjust'), NA('Transform'), NA('Correction'), '-', NA('Artistic Media'), NA('Blend'), 'contourDock', NA('Envelope', 'Ctrl+F7'), NA('Extrude'), NA('Bevel'), NA('Lens', 'Alt+F3'), '-',
+    NA('Add Perspective…'), 'clearEffect', NA('Copy Effect'), NA('Clone Effect'), '-', 'filletDock', 'bleed3', '-', NA('Rollover')]],
+  ['bitmaps', 'Bitmaps', [NA('Convert to Bitmap…'), '-', NA('Auto Adjust'), NA('Image Adjustment Lab…'), NA('Straighten Image…'), '-', NA('Edit Bitmap…'), NA('Crop Bitmap'), NA('Resample…'), NA('Mode'), NA('Inflate Bitmap'), NA('Bitmap Color Mask'), '-',
+    NA('Break Link'), NA('Update from Link'), '-', NA('Quick Trace'), NA('Centerline Trace'), NA('Outline Trace'), '-', NA('3D Effects'), NA('Art Strokes'), NA('Blur'), NA('Camera'), NA('Color Transform'),
+    NA('Contour'), NA('Creative'), NA('Custom'), NA('Distort'), NA('Noise'), NA('Sharpen'), NA('Texture'), '-', NA('Plug-Ins')]],
+  ['text', 'Text', ['textProps', NA('Tabs…'), NA('Columns…'), NA('Bullets…'), NA('Drop Cap…'), NA('Font Playground'), '-', 'editText', NA('Insert Character', 'Ctrl+F11'), NA('Insert Formatting Code'), '-',
+    NA('Convert', 'Ctrl+F8'), NA('Show Non-Printing Characters'), '-', NA('Paragraph Text Frame'), '-', NA('Fit Text to Path'), NA('Straighten Text'), NA('Align To Baseline', 'Alt+F12'), NA('Align To Baseline Grid'), '-',
+    NA('Use Hyphenation'), NA('Hyphenation Settings…'), NA('Writing Tools'), '-', SUB('Change Case', ['caseUpper', 'caseLower', 'caseTitle']), NA('Make text Web-compatible'), '-', NA('Encode…'), '-', NA('WhatTheFont?!…'), '-', 'textStats', NA('Font List Options…')]],
+  ['table', 'Table', [NA('Create New Table…'), NA('Convert Text to Table…'), NA('Convert Table to Text…'), '-', NA('Insert'), NA('Select'), NA('Delete'), NA('Distribute'), '-', NA('Merge Cells'), NA('Split into Rows…'), NA('Split into Columns…'), NA('Unmerge Cells')]],
+  ['tools', 'Tools', ['options', NA('Customization…'), 'saveDefaults', '-', NA('Color Management'), '-', NA('Create'), '-', NA('Macros')]],
+  ['window', 'Window', ['newWindow', 'refreshWindow', NA('Close Window', 'Ctrl+F4'), NA('Close All'), '-', NA('Cascade'), NA('Tile Horizontally'), NA('Tile Vertically'), NA('Combine Windows'), NA('Dock Window'), '-', NA('Workspace'), '-',
+    SUB('Dockers', DOCKS.map(d => 'dock_' + d[0])), SUB('Toolbars', ['tbStd', 'tbProp', 'tbTools', 'tbStatus']), SUB('Color Palettes', ['tbPalette']), '-', 'welcome', 'docEntry']],
+  ['help', 'Help', ['shortcuts', '-', 'welcome', NA('Video Tutorials…'), 'hints', 'quickStart', NA('Insights from the Experts…'), '-', 'whatsNew', NA("Highlight What's New"), '-', NA('Updates…'), NA('CorelDRAW.com…'), NA('Corel Support…'), '-',
+    NA('About CorelDRAW Membership…'), NA('Account Settings…'), NA('Sign In'), '-', 'about']],
 ];
 
 const DOCK = `
@@ -183,7 +220,7 @@ const TEMPLATE = `
   <div class="cr-pal">${LINE_ORDER.map(t => `<button class="cr-sw cr-lt" data-line="${t}" title="Line type: ${LINE_TYPES[t].label}" style="background:${LINE_TYPES[t].color}">${LINE_TYPES[t].label[0]}</button>`).join('')}<i class="cr-palsep"></i>` +
   `<button class="cr-sw cr-none" data-col="" title="No colour · left-click: no fill · right-click: outline back to its line-type colour">✕</button>${PALETTE.map(c => `<button class="cr-sw" data-col="${c}" title="${c} · left-click: fill · right-click: outline" style="background:${c}"></button>`).join('')}</div>
 </div>
-<div class="cr-status"><span data-r="pos"></span><span data-r="info"></span><span data-r="lineinfo"></span></div>
+<div class="cr-status"><span class="cr-pgnav" title="Fold Lab drawings have one page">◂ 1 of 1 ▸ <b>Page 1</b></span><span data-r="pos"></span><span data-r="info"></span><span data-r="lineinfo"></span></div>
 <div class="cr-pop" data-r="pop" hidden></div>
 <div class="cr-modal" data-r="modal" hidden></div>
 <input type="file" data-r="file" accept=".pdf,.ai,.svg,.dxf,.cdr,.foldlab,application/pdf,image/svg+xml" hidden>`;
@@ -219,8 +256,10 @@ export function initCorel({ onFold } = {}) {
     alignTo: 'last', sh: { op: 'weld', keepSrc: false, keepTgt: false }, joinTol: 0.1,
     ct: { dir: 'outside', off: 3, steps: 1, join: 'miter', line: 'bleed' }, fl: { mode: 'round', r: 3 }, sr: { n: 3, dx: 10, dy: 0, mode: 'offset' },
     lightPage: true, alignGuides: true, alignLines: null, textSize: 24, font: 'Arial', editing: null, hideId: null,
+    viewMode: 'enhanced', showPage: true, dynGuides: true, hints: true, welcomeAtStart: false, pickFrom: false, lastCmd: null, full: null,
+    ui: { std: true, prop: true, tools: true, status: true, palette: true },
   };
-  const PREFS = ['lightPage', 'alignGuides', 'showGrid', 'showRulers', 'showGuides', 'nudge', 'gridStep', 'textSize', 'font', 'lockRatio'];
+  const PREFS = ['lightPage', 'alignGuides', 'showGrid', 'showRulers', 'showGuides', 'nudge', 'gridStep', 'textSize', 'font', 'lockRatio', 'viewMode', 'showPage', 'dynGuides', 'hints', 'welcomeAtStart', 'ui'];
   try { const pr = JSON.parse(localStorage.getItem(PREF_KEY) || '{}'); PREFS.forEach(k => { if (pr[k] != null) st[k] = pr[k]; }); if (pr.snap) st.snap = { ...st.snap, ...pr.snap }; } catch { /* storage off */ }
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify({ ...Object.fromEntries(PREFS.map(k => [k, st[k]])), snap: st.snap })); } catch { /* storage off */ } };
   let recentCache = [];
@@ -354,7 +393,7 @@ export function initCorel({ onFold } = {}) {
     let x = p.x, y = p.y, kx = null, ky = null, bx = tol, by = tol, ax = null, ay = null;
     const sx = (v, k) => { const d = Math.abs(v - p.x); if (d < bx) { bx = d; x = v; kx = k; ax = null; } };
     const sy = (v, k) => { const d = Math.abs(v - p.y); if (d < by) { by = d; y = v; ky = k; ay = null; } };
-    if (st.alignGuides && !noObjects) {
+    if (st.dynGuides && !noObjects) {
       for (const s of D.shapes) {
         if (!isVisible(s) || !isPath(s) || (skipIds && skipIds.has(s.id))) continue;
         s.pts.forEach((q, i) => {
@@ -478,6 +517,20 @@ export function initCorel({ onFold } = {}) {
     svg.setPointerCapture(e.pointerId);
     const p = toWorld(e), k = K(), tol = 6 * k;
     st.info = '';
+    if (st.pickFrom && e.button === 0) {
+      st.pickFrom = false;
+      const h = hitShape(D.shapes, p, tol, isVisible);
+      if (!h || st.sel.includes(h.shape.id)) { msg(''); return update(); }
+      const src = h.shape;
+      commit({ shapes: mapSel(z => {
+        const c = { ...z };
+        for (const key of ['color', 'fill', 'pen']) { if (src[key] != null) c[key] = src[key]; else delete c[key]; }
+        if (isPath(src) && isPath(z)) c.line = src.line;
+        if (isText(src) && isText(z)) { c.font = src.font; c.size = src.size; c.tw = measure(z.text, src.font); }
+        return c;
+      }) });
+      return msg('Properties copied.');
+    }
     if (e.button === 0) {
       const now = performance.now(), dbl = now - lastDown.t < 380 && Math.hypot(e.clientX - lastDown.x, e.clientY - lastDown.y) < 5;
       lastDown = dbl ? { t: 0, x: 0, y: 0 } : { t: now, x: e.clientX, y: e.clientY };
@@ -1123,7 +1176,7 @@ export function initCorel({ onFold } = {}) {
     snapObjects: { label: 'Snap to Objects', key: 'Alt+Z', on: () => st.snap.objects, run: () => { st.snap.objects = !st.snap.objects; update(); } },
     snapPage: { label: 'Snap to Page', on: () => st.snap.page, run: () => { st.snap.page = !st.snap.page; update(); } },
     clearGuides: { label: 'Delete All Guidelines', en: () => D.guides.h.length + D.guides.v.length, run: () => commit({ guides: { h: [], v: [] } }) },
-    transform: { label: 'Transformations…', key: 'Alt+F7', run: () => openDock('transform') },
+    transform: { label: 'Transformations…', run: () => openDock('transform') },
     alignDock: { label: 'Align and Distribute…', key: 'Ctrl+Shift+A', run: () => openDock('align') },
     alignLeft: { label: 'Align Left', key: 'L', en: need(1), run: () => alignCmd('left') },
     alignRight: { label: 'Align Right', key: 'R', en: need(1), run: () => alignCmd('right') },
@@ -1152,7 +1205,7 @@ export function initCorel({ onFold } = {}) {
     intersect: { label: 'Intersect', en: need(2), run: () => runShaping('intersect') },
     shapingDock: { label: 'Shaping…', run: () => openDock('shaping') },
     shApply: { label: 'Apply shaping', run: () => runShaping(st.sh.op) },
-    joinCurvesDock: { label: 'Join Curves…', run: () => openDock('join') },
+    joinCurvesDock: { label: 'Join Curves', run: () => openDock('join') },
     joinCurves: {
       label: 'Join curves', run: () => {
         const ss = pathSel();
@@ -1222,7 +1275,7 @@ export function initCorel({ onFold } = {}) {
         msg(`Layer deleted; its objects moved to ${keep[0].name}.`);
       },
     },
-    shortcuts: { label: 'Keyboard shortcuts', run: () => openPop(root.getBoundingClientRect().left + 80, root.getBoundingClientRect().top + 60, null, shortcutsHTML()) },
+    shortcuts: { label: 'Product Help (keyboard shortcuts)…', key: 'F1', run: () => openPop(root.getBoundingClientRect().left + 80, root.getBoundingClientRect().top + 60, null, shortcutsHTML()) },
     // property-bar only
     portrait: { label: 'Portrait', run: () => { const { w, h } = D.page; if (w > h) { D.page = { w: h, h: w }; save(); update(); } } },
     landscape: { label: 'Landscape', run: () => { const { w, h } = D.page; if (h > w) { D.page = { w: h, h: w }; save(); update(); } } },
@@ -1233,8 +1286,100 @@ export function initCorel({ onFold } = {}) {
     nCusp: { label: 'Cusp node', run: () => nodeCmd('cusp') }, nSmooth: { label: 'Smooth node', run: () => nodeCmd('smooth') }, nSym: { label: 'Symmetrical node', run: () => nodeCmd('symmetric') },
     nRev: { label: 'Reverse direction', run: () => nodeCmd('reverse') }, nClose: { label: 'Extend curve to close', run: () => nodeCmd('close') },
     nAll: { label: 'Select all nodes', run: () => nodeCmd('selectAll') },
-    zoomIn: { label: 'Zoom in', run: () => zoomBy(0.5) },
+    zoomIn: { label: 'Zoom In', run: () => zoomBy(0.5) },
+    close: { label: 'Close', run: () => CMD.new.run() },
+    closeAll: { label: 'Close All', run: () => CMD.new.run() },
+    revert: { label: 'Revert', en: () => !!(D.docId && D.dirty), run: () => openDocById(D.docId) },
+    publishPdf: { label: 'Publish to PDF…', en: () => visibleShapes().length, run: () => publishPDF() },
+    print: { label: 'Print…', key: 'Ctrl+P', en: () => visibleShapes().length, run: () => printPage() },
+    printPreview: { label: 'Print Preview…', en: () => visibleShapes().length, run: () => fullPreview(false) },
+    docProps: { label: 'Document Properties…', run: () => docPropsDialog() },
+    exit: { label: 'Exit (back to 3D Fold)', run: () => { const t = document.querySelector('.tab[data-tab="fold"]'); if (t) t.click(); } },
+    repeat: { label: 'Repeat', key: 'Ctrl+R', en: () => !!(st.lastCmd && CMD[st.lastCmd] && (!CMD[st.lastCmd].en || CMD[st.lastCmd].en())), run: () => CMD[st.lastCmd].run() },
+    undoManager: { label: 'Undo Manager', run: () => undoManagerDialog() },
+    clone: { label: 'Clone', en: need(1), run: () => { const ids = new Set(st.sel); const cs = clones(D.shapes.filter(z => ids.has(z.id))); commit({ shapes: [...D.shapes, ...cs] }, cs.map(z => z.id)); } },
+    copyProps: { label: 'Copy Properties From…', en: need(1), run: () => { st.pickFrom = true; msg('Click the object to copy its line type, colours and outline width from.'); update(); } },
+    selAllObjects: { label: 'Objects', run: () => { setTool('pick'); setSel(D.shapes.filter(isEditable).map(z => z.id)); update(); } },
+    selAllText: { label: 'Text', run: () => { setTool('pick'); setSel(D.shapes.filter(z => isEditable(z) && isText(z)).map(z => z.id)); update(); } },
+    findText: { label: 'Find Text…', run: () => findReplaceDialog(false) },
+    replaceText: { label: 'Replace Text…', run: () => findReplaceDialog(true) },
+    fullscreen: { label: 'Full-screen Preview', key: 'F9', run: () => fullPreview(false) },
+    previewSel: { label: 'Preview Selected Only', en: need(1), run: () => fullPreview(true) },
+    showPage: { label: 'Page Border', on: () => st.showPage, run: () => { st.showPage = !st.showPage; update(); } },
+    switchOrient: { label: 'Switch Page Orientation', run: () => { D.page = { w: D.page.h, h: D.page.w }; D.dirty = true; save(); update(); zoomPage(); } },
+    pageSetup: { label: 'Page Setup…', run: () => docPropsDialog() },
+    toggleDyn: { label: 'Dynamic Guides', key: 'Alt+Shift+D', on: () => st.dynGuides, run: () => { st.dynGuides = !st.dynGuides; update(); } },
+    reverseOrder: {
+      label: 'Reverse Order', en: need(2), run: () => {
+        const sel = new Set(st.sel), idx = [];
+        D.shapes.forEach((z, i) => sel.has(z.id) && idx.push(i));
+        const items = idx.map(i => D.shapes[i]).reverse(), a = D.shapes.slice();
+        idx.forEach((i, k) => (a[i] = items[k]));
+        commit({ shapes: a });
+      },
+    },
+    frontMinusBack: { label: 'Front Minus Back', en: need(2), run: () => minusCmd(true) },
+    backMinusFront: { label: 'Back Minus Front', en: need(2), run: () => minusCmd(false) },
+    createBoundary: {
+      label: 'Create Boundary', en: () => pathSel().some(z => z.closed), run: () => {
+        const cl = pathSel().filter(z => z.closed);
+        const add = cl.length > 1 ? (weld(cl) || { add: [] }).add : clones(cl).map(z => { const c = { ...z }; delete c.gid; delete c.link; return c; });
+        if (!add.length) return msg('Create Boundary needs closed shapes.');
+        commit({ shapes: [...D.shapes, ...add.map(z => ({ ...z, layer: cl[0].layer }))] }, add.map(z => z.id));
+      },
+    },
+    convertCurves: {
+      label: 'Convert to Curves', key: 'Ctrl+Q', en: () => selShapes().some(isDim), run: () => {
+        const add = [], rm = [];
+        for (const z of selShapes().filter(isDim)) { rm.push(z.id); for (const poly of segPolys(z)) add.push({ id: uid(), pts: poly.map(q => ({ x: q.x, y: q.y })), closed: false, line: 'bleed', color: '#808080', layer: z.layer }); }
+        commit({ shapes: replaced(rm, add) }, add.map(z => z.id));
+        msg('Dimension lines are now plain lines (Bleed type, grey), so they are not folded or cut.');
+      },
+    },
+    convertOutline: {
+      label: 'Convert Outline to Object', key: 'Ctrl+Shift+Q', en: () => pathSel().length, run: () => {
+        const add = [], rm = [];
+        for (const z of pathSel()) {
+          const w = (z.pen || 0.25) / 2, out = contour([z], w, { join: 'miter' });
+          if (z.closed) out.push(...contour([z], w, { inside: true, join: 'miter' }));
+          if (!out.length) continue;
+          const gid = 'c' + uid(), col = z.color || LINE_TYPES[z.line].color;
+          rm.push(z.id); add.push(...out.map(o => ({ ...o, line: z.line, fill: col, color: col, layer: z.layer, gid })));
+        }
+        commit({ shapes: replaced(rm, add) }, add.map(z => z.id));
+      },
+    },
+    objProps: { label: 'Object Properties', key: 'Alt+Enter', en: need(1), run: () => objPropsDialog() },
+    objectManager: { label: 'Object Manager', run: () => openDock('objects') },
+    clearEffect: { label: 'Clear Effect', en: () => selShapes().some(z => z.link), run: () => ungroupCmd('k') },
+    textProps: { label: 'Text Properties', key: 'Ctrl+T', run: () => { if (!selShapes().some(isText)) setTool('text'); setTimeout(() => { const f = R('prop').querySelector('[data-p="font"]'); if (f) f.focus(); }); } },
+    editText: { label: 'Edit Text…', key: 'Ctrl+Shift+T', en: () => selShapes().some(isText), run: () => editText(selShapes().find(isText)) },
+    caseUpper: { label: 'UPPERCASE', en: () => selShapes().some(isText), run: () => caseCmd(t => t.toUpperCase()) },
+    caseLower: { label: 'lowercase', en: () => selShapes().some(isText), run: () => caseCmd(t => t.toLowerCase()) },
+    caseTitle: { label: 'Title Case', en: () => selShapes().some(isText), run: () => caseCmd(t => t.toLowerCase().replace(/(^|\s)\S/g, c => c.toUpperCase())) },
+    textStats: { label: 'Text Statistics…', run: () => textStatsDialog() },
+    options: { label: 'Options…', key: 'Ctrl+J', run: () => optionsDialog() },
+    saveDefaults: { label: 'Save Settings as Default', run: () => { savePrefs(); msg('Settings saved as the default in this browser.'); } },
+    newWindow: { label: 'New Window', run: () => window.open(location.href, '_blank') },
+    refreshWindow: { label: 'Refresh Window', run: () => { last3d = null; propKey = ''; layersKey = ''; colsKey = ''; update(); } },
+    tbStd: { label: 'Standard', on: () => st.ui.std, run: () => { st.ui.std = !st.ui.std; update(); } },
+    tbProp: { label: 'Property Bar', on: () => st.ui.prop, run: () => { st.ui.prop = !st.ui.prop; update(); } },
+    tbTools: { label: 'Toolbox', on: () => st.ui.tools, run: () => { st.ui.tools = !st.ui.tools; update(); } },
+    tbStatus: { label: 'Status Bar', on: () => st.ui.status, run: () => { st.ui.status = !st.ui.status; update(); } },
+    tbPalette: { label: 'Default Palette', on: () => st.ui.palette, run: () => { st.ui.palette = !st.ui.palette; update(); } },
+    welcome: { label: 'Welcome Screen', run: () => welcomeDialog() },
+    docEntry: { label: 'Drawing', on: () => true, run: () => {} },
+    hints: { label: 'Hints', on: () => st.hints, run: () => { st.hints = !st.hints; propKey = ''; update(); } },
+    quickStart: { label: 'Quick Start Guide…', run: () => infoDialog('Quick Start Guide', QUICK_START) },
+    whatsNew: { label: "What's New?…", run: () => infoDialog("What's New in the Corel tab", WHATS_NEW) },
+    about: { label: 'About Fold Lab Corel…', run: () => infoDialog('About', '<p>Fold Lab — Corel tab. A CorelDRAW X7-style dieline editor for Navratan Offset, built into Fold Lab.</p><p class="hint">Bitmap, table, barcode, PowerClip and lens functions are shown greyed out: Fold Lab works with vector dielines only.</p>') },
   };
+  for (const [id, label] of DOCKS) CMD['dock_' + id] = { label, on: () => root.querySelector(`[data-dock="${id}"]`).open, run: () => { const d = root.querySelector(`[data-dock="${id}"]`); if (d.open) d.open = false; else openDock(id); update(); } };
+  for (const [m, label] of [['simple', 'Simple Wireframe'], ['wire', 'Wireframe'], ['draft', 'Draft'], ['normal', 'Normal'], ['enhanced', 'Enhanced']]) CMD['vm' + m[0].toUpperCase() + m.slice(1)] = { label, on: () => st.viewMode === m, run: () => { st.viewMode = m; update(); } };
+  for (const t of LINE_ORDER) CMD['find_' + t] = { label: `Select all ${LINE_TYPES[t].label} lines`, run: () => { setTool('pick'); setSel(D.shapes.filter(z => isEditable(z) && isPath(z) && z.line === t).map(z => z.id)); update(); msg(`${st.sel.length} ${LINE_TYPES[t].label} line(s) selected.`); } };
+  for (const [m, k] of [['Pos', 'F7'], ['Rot', 'F8'], ['Scale', 'F9'], ['Size', 'F10']]) CMD['tf' + m] = { label: { Pos: 'Position', Rot: 'Rotate', Scale: 'Scale and Mirror', Size: 'Size' }[m], key: 'Alt+' + k, run: () => { st.tf.mode = m === 'Pos' ? 'pos' : m.toLowerCase().slice(0, m === 'Rot' ? 3 : 10); renderTfFields(); openDock('transform'); update(); } };
+  const REPEAT = new Set(['duplicate', 'clone', 'mirrorH', 'mirrorV', 'alignLeft', 'alignRight', 'alignTop', 'alignBottom', 'alignCx', 'alignCy', 'alignPage', 'toFront', 'toBack', 'forward', 'backward',
+    'tfApply', 'srApply', 'ctApply', 'bleed3', 'flApply', 'weld', 'trim', 'intersect', 'convertOutline', 'group', 'combine', 'lockObj']);
   const LINE_CMDS = Object.fromEntries(LINE_ORDER.map(t => ['line_' + t, { label: LINE_TYPES[t].label, run: () => applyLine(t) }]));
   Object.assign(CMD, LINE_CMDS);
   const KEYMAP = Object.fromEntries(Object.entries(CMD).filter(([, c]) => c.key).map(([id, c]) => [c.key, id]));
@@ -1243,54 +1388,86 @@ export function initCorel({ onFold } = {}) {
     const c = CMD[id];
     if (!c || (c.en && !c.en())) return;
     closePop();
+    if (REPEAT.has(id)) st.lastCmd = id;
     c.run();
     savePrefs();
   }
+  function minusCmd(front) {
+    const ss = selShapes(), order = ss.slice().sort((a, b) => D.shapes.indexOf(a) - D.shapes.indexOf(b));
+    const target = front ? order[order.length - 1] : order[0], others = ss.filter(z => z.id !== target.id);
+    const res = trim(target, others, false);
+    if (!res) return msg('The other objects must be closed shapes.', 'err');
+    commit({ shapes: replaced([...res.remove, ...others.map(z => z.id)], res.add) }, res.add.map(z => z.id));
+  }
+  function caseCmd(fn) { commit({ shapes: mapSel(z => (isText(z) ? { ...z, text: fn(z.text), tw: measure(fn(z.text), z.font) } : z)) }); }
   function applyLine(t) {
     st.lineType = t;
     const ids = selShapes().filter(isPath).map(s => s.id);
     if (ids.length) commit({ shapes: mapSel(s => ({ ...s, line: t }), ids) }); else update();
   }
 
-  // ---------- popup menus ----------
-  function menuHTML(ids) {
-    return ids.map(id => {
-      if (id === '-') return '<hr>';
-      if (id === 'recent') return recentCache.length ? recentCache.map(d => `<button class="cr-mi" data-open="${esc(d.id)}"><i></i><span>${esc(d.name)}</span><kbd>${new Date(d.savedAt).toLocaleDateString()}</kbd></button>`).join('') : '<button class="cr-mi" disabled><i></i><span>No saved drawings yet</span><kbd></kbd></button>';
-      const c = CMD[id];
+  // ---------- popup menus (with submenus, like CorelDRAW) ----------
+  let pops = [];
+  function menuHTML(items) {
+    return items.map((it, idx) => {
+      if (it === '-') return '<hr>';
+      if (it === 'recent') return recentCache.length ? recentCache.map(d => `<button class="cr-mi" data-open="${esc(d.id)}"><i></i><span>${esc(d.name)}</span><kbd>${new Date(d.savedAt).toLocaleDateString()}</kbd></button>`).join('') : '<button class="cr-mi" disabled><i></i><span>No saved drawings yet</span><kbd></kbd></button>';
+      if (typeof it === 'object' && it.na) return `<button class="cr-mi na" disabled title="Not available in Fold Lab"><i></i><span>${esc(it.na)}</span><kbd>${esc(it.key)}</kbd></button>`;
+      if (typeof it === 'object' && it.sub) return `<button class="cr-mi" data-sub="${idx}"><i></i><span>${esc(it.sub)}</span><kbd>▸</kbd></button>`;
+      const c = CMD[it];
+      if (!c) return '';
+      const label = it === 'docEntry' ? `${D.name || 'Untitled'}${D.dirty ? ' *' : ''}` : c.label;
       const dis = c.en && !c.en(), on = c.on && c.on();
-      return `<button class="cr-mi" data-cmd="${id}"${dis ? ' disabled' : ''}><i>${on ? '✓' : ''}</i><span>${esc(c.label)}</span><kbd>${esc(c.key || '')}</kbd></button>`;
+      return `<button class="cr-mi" data-cmd="${it}"${dis ? ' disabled' : ''}><i>${on ? (it === 'docEntry' || it.startsWith('vm') ? '●' : '✓') : ''}</i><span>${esc(label)}</span><kbd>${esc(c.key || '')}</kbd></button>`;
     }).join('');
   }
-  function openPop(x, y, ids, html) {
-    const pop = R('pop');
-    pop.innerHTML = html || menuHTML(ids);
-    pop.hidden = false;
+  function showMenu(x, y, items, level = 0, html) {
+    while (pops.length > level) pops.pop().remove();
+    const pop = document.createElement('div');
+    pop.className = 'cr-pop';
+    pop.innerHTML = html || menuHTML(items);
+    root.appendChild(pop);
     const rr = root.getBoundingClientRect(), pw = pop.offsetWidth, ph = pop.offsetHeight;
-    pop.style.left = Math.min(x - rr.left, rr.width - pw - 4) + 'px';
+    let left = x - rr.left;
+    if (level && left + pw > rr.width) left = Math.max(0, left - pw - (pops[level - 1] ? pops[level - 1].offsetWidth : 0) + 4);
+    pop.style.left = Math.max(0, Math.min(left, rr.width - pw - 4)) + 'px';
     pop.style.top = Math.max(0, Math.min(y - rr.top, rr.height - ph - 4)) + 'px';
+    pops.push(pop);
+    if (items) pop.addEventListener('mouseover', e => {
+      const b = e.target.closest('.cr-mi');
+      if (!b) return;
+      const lvl = pops.indexOf(pop);
+      if (b.dataset.sub != null) {
+        if (pops[lvl + 1] && pops[lvl + 1].dataset.from === b.dataset.sub) return;
+        const r = b.getBoundingClientRect();
+        showMenu(r.right - 3, r.top - 5, items[+b.dataset.sub].items, lvl + 1);
+        pops[lvl + 1].dataset.from = b.dataset.sub;
+      } else while (pops.length > lvl + 1) pops.pop().remove();
+    });
   }
-  function closePop() { R('pop').hidden = true; menuOpen = null; root.querySelectorAll('.cr-mb.on').forEach(b => b.classList.remove('on')); }
+  const openPop = (x, y, ids, html) => showMenu(x, y, ids, 0, html);
+  function closePop() { while (pops.length) pops.pop().remove(); menuOpen = null; root.querySelectorAll('.cr-mb.on').forEach(b => b.classList.remove('on')); }
   function contextItems() {
-    if (!st.sel.length) return ['paste', 'selectAll', '-', 'zoomPage', 'zoomAll', '-', 'toggleGuides', 'snapObjects'];
-    return ['undo', '-', 'cut', 'copy', 'paste', 'delete', '-', 'line_cut', 'line_crease', 'line_perf', 'line_bleed', '-', 'group', 'ungroup', 'combine', 'breakApart', '-', 'toFront', 'toBack', '-', 'weld', 'trim', 'intersect', '-', 'zoomSel'];
+    if (!st.sel.length) return ['paste', 'selectAll', '-', 'zoomPage', 'zoomAll', '-', 'toggleGuides', 'snapObjects', '-', 'docProps'];
+    return ['undo', '-', 'cut', 'copy', 'paste', 'delete', '-', SUB('Line type', ['line_cut', 'line_crease', 'line_perf', 'line_bleed']), '-', 'group', 'ungroup', 'combine', 'breakApart', '-',
+      SUB('Order', ['toFront', 'toBack', 'forward', 'backward']), SUB('Shaping', ['weld', 'trim', 'intersect']), '-', 'lockObj', 'convertOutline', '-', 'objProps', 'zoomSel'];
   }
   function shortcutsHTML() {
-    const rows = [['Pick tool', 'Space'], ['Shape tool', 'F10'], ['Freehand', 'F5'], ['Rectangle', 'F6'], ['Ellipse', 'F7'], ['Polygon', 'Y'], ['Zoom / Pan / Eraser', 'Z / H / X'],
+    const rows = [['Pick tool', 'Space'], ['Shape tool', 'F10'], ['Freehand', 'F5'], ['Rectangle', 'F6'], ['Ellipse', 'F7'], ['Polygon', 'Y'], ['Text', 'F8'], ['Zoom / Pan / Eraser', 'Z / H / X'],
       ...Object.values(CMD).filter(c => c.key).map(c => [c.label, c.key]), ['Nudge / super / micro', 'Arrows / Shift / Ctrl'], ['Leave a copy while dragging', 'Right-click'], ['Constrain', 'Ctrl'], ['From centre', 'Shift']];
-    return `<div class="cr-keys"><b>Keyboard shortcuts</b>${rows.map(([a, b]) => `<div><span>${esc(a)}</span><kbd>${esc(b)}</kbd></div>`).join('')}<p class="hint">Ctrl+N, Ctrl+PgUp/PgDn may be taken by the browser — use the menus for those.</p></div>`;
+    return `<div class="cr-keys"><b>Keyboard shortcuts</b>${rows.map(([a, b]) => `<div><span>${esc(a)}</span><kbd>${esc(b)}</kbd></div>`).join('')}<p class="hint">Ctrl+N, Ctrl+W, Ctrl+PgUp/PgDn are kept by the browser — use the menus for those.</p></div>`;
   }
   root.querySelectorAll('.cr-mb').forEach(b => {
     const open = () => {
       const m = MENUS.find(x => x[0] === b.dataset.menu), r = b.getBoundingClientRect();
-      openPop(r.left, r.bottom, m[2]);
+      showMenu(r.left, r.bottom, m[2], 0);
       menuOpen = m[0];
       b.classList.add('on');
     };
     b.addEventListener('click', e => { e.stopPropagation(); if (b.dataset.menu === 'file') refreshRecent().then(() => { if (menuOpen === 'file') { closePop(); open(); } }); if (menuOpen === b.dataset.menu) closePop(); else { closePop(); open(); } });
     b.addEventListener('mouseenter', () => { if (menuOpen && menuOpen !== b.dataset.menu) { closePop(); open(); } });
   });
-  document.addEventListener('pointerdown', e => { if (!R('pop').hidden && !R('pop').contains(e.target) && !e.target.closest('.cr-mb')) closePop(); });
+  document.addEventListener('pointerdown', e => { if (pops.length && !pops.some(p => p.contains(e.target)) && !e.target.closest('.cr-mb')) closePop(); });
 
   // ---------- clicks + inputs ----------
   root.addEventListener('click', e => {
@@ -1425,6 +1602,7 @@ export function initCorel({ onFold } = {}) {
     return `${e.ctrlKey || e.metaKey ? 'Ctrl+' : ''}${e.altKey ? 'Alt+' : ''}${e.shiftKey && k.length > 1 ? 'Shift+' : ''}${e.shiftKey && k.length === 1 && (e.ctrlKey || e.metaKey || e.altKey) ? 'Shift+' : ''}${k}`;
   }
   function onKey(e) {
+    if (st.full) { e.preventDefault(); return closeFull(); }
     if (root.hidden || !R('modal').hidden) return;
     const tag = (e.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
@@ -1461,11 +1639,11 @@ export function initCorel({ onFold } = {}) {
     const v = st.view, k = K(), ss = selShapes(), LP = st.lightPage, AC = LP ? '#4d7c0f' : ACCENT, DC = LP ? '#6b7280' : DIM_COLOR;
     svg.setAttribute('viewBox', `${v.x} ${v.y} ${v.w} ${v.h}`);
     const T = st.tool;
-    svg.style.cursor = drag && drag.mode === 'pan' ? 'grabbing' : T === 'hand' ? 'grab' : T === 'zoom' ? 'zoom-in' : T === 'pick' || T === 'shape' ? 'default' : 'crosshair';
+    svg.style.cursor = st.pickFrom ? 'copy' : drag && drag.mode === 'pan' ? 'grabbing' : T === 'hand' ? 'grab' : T === 'zoom' ? 'zoom-in' : T === 'pick' || T === 'shape' ? 'default' : 'crosshair';
     const o = [];
     const pg = D.page;
-    o.push(`<rect x="${pg.w * 0 + 2.5 * k}" y="${2.5 * k}" width="${pg.w}" height="${pg.h}" fill="#000" opacity=".5"/>`);
-    o.push(`<rect x="0" y="0" width="${pg.w}" height="${pg.h}" fill="${LP ? '#ffffff' : '#1d1d1d'}" stroke="${LP ? '#9a9a9a' : '#3c3c3c'}" stroke-width="${k}"/>`);
+    if (st.showPage) o.push(`<rect x="${2.5 * k}" y="${2.5 * k}" width="${pg.w}" height="${pg.h}" fill="#000" opacity=".5"/>`);
+    if (st.showPage) o.push(`<rect x="0" y="0" width="${pg.w}" height="${pg.h}" fill="${LP ? '#ffffff' : '#1d1d1d'}" stroke="${LP ? '#9a9a9a' : '#3c3c3c'}" stroke-width="${k}"/>`);
     if (st.showGrid) {
       const mg = st.gridStep * (v.w / st.gridStep > 400 ? 10 : 1), mi = mg / (v.w / mg > 80 ? 1 : 5);
       o.push(`<defs><pattern id="crGmi" width="${mi}" height="${mi}" patternUnits="userSpaceOnUse"><path d="M ${mi} 0 L 0 0 0 ${mi}" fill="none" stroke="${LP ? '#f0f0f0' : '#252525'}" stroke-width="${k}"/></pattern>` +
@@ -1488,7 +1666,8 @@ export function initCorel({ onFold } = {}) {
       if (isDim(s)) { if (!selSet.has(s.id)) o.push(dimSVG(s, DC, k, 3)); continue; }
       const locked = layerOf(s).locked || s.locked;
       if (isText(s)) { o.push(textSVG(s, s.fill || (LP ? '#111111' : '#eeeeee'), locked ? ' opacity=".55"' : '')); continue; }
-      o.push(`<path d="${toD(s)}" fill="${s.fill && s.closed ? s.fill : 'none'}" stroke="${s.color || (LINE_TYPES[s.line] ? LINE_TYPES[s.line].color : '#888')}" stroke-width="${Math.max(s.pen || 0, 1.4 * k)}"${dashAttr(s.line, k)} stroke-linejoin="round"${locked ? ' opacity=".55"' : ''}/>`);
+      const VM = st.viewMode, wire = VM === 'wire' || VM === 'simple';
+      o.push(`<path d="${toD(s)}" fill="${!wire && s.fill && s.closed ? s.fill : 'none'}" stroke="${wire ? (LP ? '#000' : '#ddd') : s.color || (LINE_TYPES[s.line] ? LINE_TYPES[s.line].color : '#888')}" stroke-width="${VM === 'enhanced' ? Math.max(s.pen || 0, 1.4 * k) : k}"${VM === 'simple' ? '' : dashAttr(s.line, k)} stroke-linejoin="round"${locked ? ' opacity=".55"' : ''}/>`);
     }
     if (T === 'vsd' && st.vsdHover && !drag) {
       const h = st.vsdHover, res = virtualSegmentDelete(h.shape, st.hover, D.shapes.filter(isVisible));
@@ -1658,7 +1837,7 @@ export function initCorel({ onFold } = {}) {
       else if (ctx === 'dim') h = `<span class="cr-pf">Dimension</span><div class="seg">${[['aligned', 'Parallel'], ['h', 'Horizontal'], ['v', 'Vertical']].map(([m, l]) => `<button data-dimmode="${m}"${st.dimMode === m ? ' class="on"' : ''}>${l}</button>`).join('')}</div>`;
       else if (ctx === 'text') h = `<label class="cr-pf">Font<select data-p="font">${FONTS.map(f => `<option>${f}</option>`).join('')}</select></label>${inp('tsize', 'Size', 48)}<span class="cr-pf">pt</span>`;
       else if (ctx === 'zoom') h = `${btn('zoomIn', 'Zoom in')}${btn('zoomOut', 'Zoom out')}${btn('zoomSel', 'Selected')}${btn('zoomAll', 'All objects')}${btn('zoomPage', 'Page')}${btn('zoom100', '100%')}`;
-      h += `<span class="cr-phint">${esc(TOOL_HINTS[st.tool] || '')}</span>`;
+      h += `<span class="cr-phint">${st.hints ? esc(TOOL_HINTS[st.tool] || '') : ''}</span>`;
       el.innerHTML = h;
     }
     // values
@@ -1774,6 +1953,8 @@ export function initCorel({ onFold } = {}) {
   }
 
   function update() {
+    root.querySelector('.cr-std').hidden = !st.ui.std; R('prop').hidden = !st.ui.prop; root.querySelector('.cr-toolbox').hidden = !st.ui.tools;
+    root.querySelector('.cr-status').hidden = !st.ui.status; root.querySelector('.cr-pal').hidden = !st.ui.palette;
     updateTitle();
     schedule3d();
     root.querySelectorAll('.cr-std [data-cmd]').forEach(b => { const c = CMD[b.dataset.cmd]; b.disabled = !!(c.en && !c.en()); b.classList.toggle('on', !!(c.on && c.on())); });
@@ -1849,6 +2030,178 @@ export function initCorel({ onFold } = {}) {
   // like CorelDRAW: Enter in a field hands the keyboard back to the drawing; buttons never keep focus
   root.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('.cr-prop input, .cr-dock input') && !e.target.closest('.cr-modal')) setTimeout(() => e.target.blur()); });
   root.addEventListener('mousedown', e => { if (e.target.closest('.cr-pal button, .cr-tool, .cr-sbtn, .cr-pb, .cr-mb, .cr-mi, .cr-lb')) e.preventDefault(); });
+
+  // ---------- dialogs ----------
+  function infoDialog(title, html) {
+    const m = modal(`<div class="cr-dlg-h"><b>${esc(title)}</b><button class="btn" data-no>Close</button></div><div class="cr-info">${html}</div>`);
+    m.querySelector('[data-no]').onclick = closeModal;
+  }
+  function ruleLines() {
+    const by = Object.fromEntries(LINE_ORDER.map(t => [t, { n: 0, len: 0 }]));
+    for (const z of D.shapes) if (isPath(z) && isVisible(z) && by[z.line]) { by[z.line].n++; by[z.line].len += shapeLen(z); }
+    return LINE_ORDER.map(t => `<span style="color:${LINE_TYPES[t].color}">●</span> ${LINE_TYPES[t].label}: ${by[t].n} lines, <b>${(by[t].len / 1000).toFixed(3)} m</b>`).join('<br>');
+  }
+  function docPropsDialog() {
+    const m = modal(`<div class="cr-dlg-h"><b>Document Properties</b><button class="btn" data-no>Close</button></div>
+      <div class="grid3"><label>Title<input class="cr-in" data-f="name" value="${esc(D.name || '')}"></label><label>Page width mm<input class="cr-in" type="number" step="any" data-f="w" value="${fmt(D.page.w)}"></label><label>Page height mm<input class="cr-in" type="number" step="any" data-f="h" value="${fmt(D.page.h)}"></label></div>
+      <div class="mk-info">${D.shapes.length} objects · ${D.layers.length} layer(s) · ${D.shapes.filter(isText).length} text · ${D.guides.h.length + D.guides.v.length} guidelines<br>${D.docId ? (D.dirty ? 'Saved, with unsaved changes' : 'Saved') : 'Not saved yet'}<br>${ruleLines()}</div>
+      <div class="row"><button class="btn primary" data-ok>OK</button></div>`);
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelector('[data-ok]').onclick = () => {
+      const v = k => m.querySelector(`[data-f="${k}"]`).value, w = parseFloat(v('w')), h = parseFloat(v('h'));
+      if (w > 0 && h > 0) D.page = { w, h };
+      D.name = v('name').trim() || D.name; D.dirty = true;
+      save(); closeModal(); update();
+    };
+  }
+  function optionsDialog() {
+    const chk = (k, l) => `<label class="lbl2"><input type="checkbox" data-o="${k}"${st[k] ? ' checked' : ''}> ${l}</label><br>`;
+    const m = modal(`<div class="cr-dlg-h"><b>Options</b><button class="btn" data-no>Cancel</button></div>
+      <div class="grid3"><label>Nudge mm<input class="cr-in" type="number" step="any" data-n="nudge" value="${st.nudge}"></label><label>Duplicate X mm<input class="cr-in" type="number" step="any" data-n="dupx" value="${st.dup.x}"></label><label>Duplicate Y mm<input class="cr-in" type="number" step="any" data-n="dupy" value="${st.dup.y}"></label>
+      <label>Grid mm<input class="cr-in" type="number" step="any" data-n="gridStep" value="${st.gridStep}"></label><label>Text size pt<input class="cr-in" type="number" step="any" data-n="textSize" value="${st.textSize}"></label><label>Font<select data-n="font">${FONTS.map(f => `<option${f === st.font ? ' selected' : ''}>${f}</option>`).join('')}</select></label></div>
+      <div style="margin-top:10px">${chk('lightPage', 'White page')}${chk('alignGuides', 'Alignment guides')}${chk('dynGuides', 'Dynamic guides')}${chk('hints', 'Show hints in the property bar')}${chk('welcomeAtStart', 'Show the Welcome screen when the Corel tab opens')}</div>
+      <p class="hint">Units: millimetres. Shift + arrow = 10 × nudge, Ctrl + arrow = 0.2 × nudge.</p>
+      <div class="row"><button class="btn primary" data-ok>OK</button></div>`);
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelector('[data-ok]').onclick = () => {
+      const n = k => m.querySelector(`[data-n="${k}"]`).value;
+      if (+n('nudge') > 0) st.nudge = +n('nudge');
+      st.dup = { x: +n('dupx') || 0, y: +n('dupy') || 0 };
+      if (+n('gridStep') > 0) st.gridStep = +n('gridStep');
+      if (+n('textSize') > 0) st.textSize = +n('textSize');
+      st.font = n('font');
+      m.querySelectorAll('[data-o]').forEach(c => (st[c.dataset.o] = c.checked));
+      savePrefs(); closeModal(); propKey = ''; update();
+    };
+  }
+  function welcomeDialog() {
+    const m = modal(`<div class="cr-welcome"><h2>Get Started</h2>
+      <div class="cr-wl"><button class="cr-wbig" data-w="new">New Document</button><button class="cr-wbig" data-w="open">Open…</button><button class="cr-wbig" data-w="import">Import a CorelDRAW PDF / SVG / DXF…</button></div>
+      <div class="cr-sub">Open Recent</div><div class="cr-wl">${recentCache.length ? recentCache.map(d => `<button class="cr-wrec" data-o="${esc(d.id)}">${esc(d.name)} <small>${new Date(d.savedAt).toLocaleDateString()}</small></button>`).join('') : '<span class="hint">Nothing saved yet.</span>'}</div>
+      <div class="row"><button class="btn" data-w="news">What's New</button><button class="btn" data-w="guide">Quick Start Guide</button><button class="btn" data-no>Close</button></div>
+      <label class="lbl2"><input type="checkbox" data-w="always"${st.welcomeAtStart ? ' checked' : ''}> Always show the Welcome screen at launch</label></div>`);
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelector('[data-w="always"]').onchange = e => { st.welcomeAtStart = e.target.checked; savePrefs(); };
+    m.querySelectorAll('[data-o]').forEach(b => (b.onclick = () => openDocById(b.dataset.o)));
+    m.querySelectorAll('button[data-w]').forEach(b => (b.onclick = () => {
+      closeModal();
+      ({ new: () => CMD.new.run(), open: () => openDialog(), import: () => R('file').click(), news: () => CMD.whatsNew.run(), guide: () => CMD.quickStart.run() })[b.dataset.w]();
+    }));
+  }
+  function textStatsDialog() {
+    const ts = D.shapes.filter(isText), all = ts.map(z => z.text).join(' ');
+    infoDialog('Text Statistics', `<p>${ts.length} text object(s) · ${all.replace(/\s/g, '').length} characters · ${all.trim() ? all.trim().split(/\s+/).length : 0} words<br>Fonts: ${[...new Set(ts.map(z => z.font || 'Arial'))].map(esc).join(', ') || '—'}</p>`);
+  }
+  function findReplaceDialog(replace) {
+    const m = modal(`<div class="cr-dlg-h"><b>${replace ? 'Replace Text' : 'Find Text'}</b><button class="btn" data-no>Close</button></div>
+      <label class="field lbl2">Find<input class="cr-in" data-f="a"></label>${replace ? '<label class="field lbl2">Replace with<input class="cr-in" data-f="b"></label>' : ''}
+      <div class="row"><button class="btn primary" data-ok>${replace ? 'Replace All' : 'Find All'}</button></div><div class="hint" data-f="res"></div>`);
+    const q = k => m.querySelector(`[data-f="${k}"]`);
+    m.querySelector('[data-no]').onclick = closeModal;
+    q('a').onkeydown = e => e.stopPropagation();
+    if (replace) q('b').onkeydown = e => e.stopPropagation();
+    setTimeout(() => q('a').focus());
+    m.querySelector('[data-ok]').onclick = () => {
+      const a = q('a').value;
+      if (!a) return;
+      const hits = D.shapes.filter(z => isText(z) && isEditable(z) && z.text.toLowerCase().includes(a.toLowerCase()));
+      if (!replace) { setTool('pick'); setSel(hits.map(z => z.id)); update(); q('res').textContent = `${hits.length} found and selected.`; return; }
+      const b = q('b').value, re = new RegExp(a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), ids = new Set(hits.map(z => z.id));
+      commit({ shapes: D.shapes.map(z => (ids.has(z.id) ? { ...z, text: z.text.replace(re, b), tw: measure(z.text.replace(re, b), z.font) } : z)) });
+      q('res').textContent = `Replaced in ${hits.length} text object(s).`;
+    };
+  }
+  function undoManagerDialog() {
+    const n = undoStack.length;
+    const m = modal(`<div class="cr-dlg-h"><b>Undo Manager</b><button class="btn" data-no>Close</button></div>
+      <div class="cr-docs">${n ? Array.from({ length: n }, (_, i) => `<div class="cr-doc"><div class="meta"><div>Step ${i + 1}</div><div>${n - i} step(s) back</div></div><button class="btn" data-u="${n - i}">Undo to here</button></div>`).join('') : '<div class="hint">Nothing to undo.</div>'}</div>
+      <p class="hint">${redoStack.length} step(s) can be redone.</p>`);
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelectorAll('[data-u]').forEach(b => (b.onclick = () => { for (let i = 0; i < +b.dataset.u; i++) undo(); closeModal(); }));
+  }
+  function objPropsDialog() {
+    const ss = selShapes(), z0 = ss[0], ps = ss.filter(isPath), t0 = ss.find(isText);
+    const m = modal(`<div class="cr-dlg-h"><b>Object Properties</b><button class="btn" data-no>Close</button></div>
+      <div class="hint">${ss.length} object(s) selected</div>
+      ${ps.length ? `<div class="grid3"><label>Line type<select data-f="line">${LINE_ORDER.map(t => `<option value="${t}"${t === ps[0].line ? ' selected' : ''}>${LINE_TYPES[t].label}</option>`).join('')}</select></label>
+      <label>Outline width<select data-f="pen">${PENS.map(([v, l]) => `<option value="${v}"${v === (ps[0].pen || 0) ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label>Outline colour<input type="color" data-f="color" value="${(ps[0].color || LINE_TYPES[ps[0].line].color).toLowerCase()}"></label></div>
+      <label class="lbl2"><input type="checkbox" data-f="typeCol"${ps[0].color ? '' : ' checked'}> Use the line-type colour</label>` : ''}
+      <div class="grid3"><label>Fill<input type="color" data-f="fill" value="${((z0 && z0.fill) || '#ffffff').toLowerCase()}"></label></div>
+      <label class="lbl2"><input type="checkbox" data-f="nofill"${z0 && z0.fill ? '' : ' checked'}> No fill</label>
+      ${t0 ? `<label class="field lbl2">Text<input class="cr-in" data-f="text" value="${esc(t0.text)}"></label>` : ''}
+      <div class="row"><button class="btn primary" data-ok>Apply</button></div>`);
+    const q = k => m.querySelector(`[data-f="${k}"]`);
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelectorAll('input.cr-in').forEach(i => (i.onkeydown = e => e.stopPropagation()));
+    m.querySelector('[data-ok]').onclick = () => {
+      commit({ shapes: mapSel(z => {
+        const c = { ...z };
+        if (isPath(z) && q('line')) {
+          c.line = q('line').value;
+          if (+q('pen').value > 0) c.pen = +q('pen').value; else delete c.pen;
+          if (q('typeCol').checked) delete c.color; else c.color = q('color').value.toUpperCase();
+        }
+        if (isText(z) || (isPath(z) && z.closed)) { if (q('nofill').checked) delete c.fill; else c.fill = q('fill').value.toUpperCase(); }
+        if (isText(z) && q('text') && q('text').value.trim() && z.id === t0.id) { c.text = q('text').value; c.tw = measure(c.text, c.font); }
+        return c;
+      }) });
+      closeModal();
+    };
+  }
+
+  // ---------- print / PDF / full-screen preview ----------
+  function pageSVG(list, box) {
+    const P = box || { x: 0, y: 0, w: D.page.w, h: D.page.h };
+    const body = list.map(z => (isDim(z) ? dimSVG(z, '#808080', 0.2, 3) : isText(z) ? textSVG(z, z.fill || '#000000')
+      : `<path d="${toD(z)}" fill="${z.fill && z.closed ? z.fill : 'none'}" stroke="${z.color || LINE_TYPES[z.line].color}" stroke-width="${z.pen || 0.25}"${LINE_TYPES[z.line].dash ? ` stroke-dasharray="${LINE_TYPES[z.line].dash.join(' ')}"` : ''}/>`)).join('');
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${r3(P.w)}mm" height="${r3(P.h)}mm" viewBox="${r3(P.x)} ${r3(P.y)} ${r3(P.w)} ${r3(P.h)}"><rect x="${P.x}" y="${P.y}" width="${P.w}" height="${P.h}" fill="#fff"/>${body}</svg>`;
+  }
+  function printPage() {
+    const w = window.open('', '_blank');
+    if (!w) return msg('Allow pop-ups for this site to print.', 'err');
+    w.document.write(`<!DOCTYPE html><html><head><title>${esc(D.name || 'dieline')}</title><style>@page{size:${D.page.w}mm ${D.page.h}mm;margin:0}html,body{margin:0}svg{display:block}</style></head><body>${pageSVG(visibleShapes())}</body></html>`);
+    w.document.close();
+    w.focus();
+    setTimeout(() => w.print(), 300);
+  }
+  async function publishPDF() {
+    try {
+      msg('Making the PDF…');
+      const { PDFDocument, rgb, StandardFonts, degrees } = await import('pdf-lib');
+      const doc = await PDFDocument.create(), K2 = 72 / 25.4;
+      doc.setTitle(D.name || 'dieline'); doc.setProducer('Fold Lab'); doc.setCreator('Fold Lab Corel tab');
+      const page = doc.addPage([D.page.w * K2, D.page.h * K2]), H = page.getHeight();
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      const col = hex => { const n = parseInt((hex || '#000000').slice(1), 16); return rgb(((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255); };
+      const text = (t, x, y, size, color, ang) => { try { page.drawText(String(t), { x: x * K2, y: H - y * K2, size: size * K2, font, color, rotate: degrees(-(ang || 0)) }); } catch { /* character not in the PDF font */ } };
+      for (const z of visibleShapes()) {
+        if (isText(z)) { text(z.text, z.x, z.y, z.size, col(z.fill || '#000000'), z.angle); continue; }
+        if (isDim(z)) {
+          const g = dimGeom(z);
+          page.drawSvgPath(segPolys(z).map(pl => 'M' + pl.map(q => `${r3(q.x)} ${r3(q.y)}`).join('L')).join(''), { x: 0, y: H, scale: K2, borderColor: col('#808080'), borderWidth: 0.2 });
+          text(`${g.len.toFixed(1)} mm`, g.mid.x, g.mid.y - 1, 3, col('#808080'), g.ang);
+          continue;
+        }
+        const lt = LINE_TYPES[z.line];
+        page.drawSvgPath(toD(z), { x: 0, y: H, scale: K2, borderColor: col(z.color || lt.color), borderWidth: z.pen || 0.25, ...(lt.dash ? { borderDashArray: lt.dash } : {}), ...(z.fill && z.closed ? { color: col(z.fill) } : {}) });
+      }
+      download(new Blob([await doc.save()], { type: 'application/pdf' }), `${exportName()}.pdf`);
+      msg('PDF ready (page size, mm accurate).');
+    } catch (e) { msg('Could not make the PDF: ' + e.message, 'err'); console.error(e); }
+  }
+  function fullPreview(selOnly) {
+    const list = selOnly ? selShapes() : visibleShapes();
+    const b = selOnly ? bboxOf(list) : null, box = b ? { x: b.x - 5, y: b.y - 5, w: b.w + 10, h: b.h + 10 } : null;
+    const ov = document.createElement('div');
+    ov.className = 'cr-full';
+    ov.innerHTML = pageSVG(list, box) + '<div class="cr-full-hint">Full-screen preview · click or press any key to close</div>';
+    ov.querySelector('svg').removeAttribute('width'); ov.querySelector('svg').removeAttribute('height');
+    ov.onclick = closeFull;
+    document.body.appendChild(ov);
+    st.full = ov;
+  }
+  function closeFull() { if (st.full) { st.full.remove(); st.full = null; } }
 
   // ---------- text editing ----------
   const mctx = document.createElement('canvas').getContext('2d');
@@ -1928,6 +2281,7 @@ export function initCorel({ onFold } = {}) {
   root.querySelectorAll('.cr-sbtn[data-cmd]').forEach(b => { const c = CMD[b.dataset.cmd]; b.title = `${c.label}${c.key ? ` (${c.key})` : ''}`; });
   renderTfFields();
   update();
+  if (st.welcomeAtStart) setTimeout(welcomeDialog, 300);
   return {
     refresh: () => { if (st.W && !fitted) { fitted = true; D.shapes.length ? zoomAll() : zoomPage(); } last3d = null; update(); },
     debug: () => ({ D, st }),
