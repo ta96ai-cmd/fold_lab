@@ -15,6 +15,7 @@ import { download, safeName } from './export/download.js';
 import { saveDieline, listDielines, getDieline, deleteDieline } from './storage/library.js';
 import { initMaker } from './ui/maker.js';
 import { initPersonalise } from './ui/personalise.js';
+import { initCorel } from './ui/corel.js';
 import { exportGLB } from './export/glb.js';
 import { makeCollapsible } from './ui/collapsible.js';
 import { pdfToDielineSVG } from './svg/parse-pdf.js';
@@ -290,15 +291,21 @@ $('saveGlb').onclick = async () => {
 };
 
 // ---------- tabs + Dieline Maker ----------
-let pers = null;
+let pers = null, corel = null;
 function showTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.tab === name));
-  $('foldApp').hidden = name !== 'fold'; $('makerApp').hidden = name !== 'maker'; $('persApp').hidden = name !== 'pers';
+  $('foldApp').hidden = name !== 'fold'; $('makerApp').hidden = name !== 'maker'; $('persApp').hidden = name !== 'pers'; $('corelApp').hidden = name !== 'corel';
   if (name === 'maker') maker.refresh();
   if (name === 'pers' && !pers) pers = initPersonalise();
-  window.__pers = pers;
+  if (name === 'corel') (corel ||= initCorel({ onFold: corelFold })).refresh();
+  window.__pers = pers; window.__corel = corel;
 }
 document.querySelectorAll('.tab').forEach(t => (t.onclick = () => showTab(t.dataset.tab)));
+/** Corel tab -> 3D Fold */
+function corelFold(svg, name) {
+  showTab('fold');
+  if (loadSVG(svg, name)) animateTo(presetAngles(state.model, 'closed'), () => { $('all').value = 90; $('allv').textContent = '90°'; $('anim').textContent = 'Unfold box'; });
+}
 $('genToggle').onclick = () => showTab('maker');
 const maker = initMaker({
   onFold: (svg, name, art) => {
