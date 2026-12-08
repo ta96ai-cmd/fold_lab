@@ -38,6 +38,9 @@ export const STYLES = {
   fol: { label: 'Full overlap slotted (FOL, 0203)', code: 'FOL', group: 'Corrugated shipping cartons', tags: 'corrugated fol 0203 full overlap slotted heavy duty stacking rough handling', params: { ...CORR }, build: p => slotted(p, 'fol') },
   cssc: { label: 'Centre special slotted (CSSC, 0204)', code: 'CSSC', group: 'Corrugated shipping cartons', tags: 'corrugated cssc 0204 centre special slotted all flaps meet', params: { ...CORR }, build: p => slotted(p, 'cssc') },
   hsc: { label: 'Half-slotted container (HSC, 0200)', code: 'HSC', group: 'Corrugated shipping cartons', tags: 'corrugated hsc 0200 half slotted open top bin tote', params: { ...CORR }, build: p => slotted(p, 'hsc') },
+  hexagon: { label: 'Hexagon tuck box', code: 'HEX', group: 'Specialty shapes', tags: 'hexagon hex six sided gift sweets candle tea premium',  params: { S: num('Side (S)', 40, 10, 600, 0.5, 'inside, each of the 6 sides'), H: COMMON.H, t: COMMON.t, glue: num('Glue flap', 15, 5, 50), tuck: num('Tuck flap', 15, 5, 300) }, build: hexagon },
+  drawer: { label: 'Drawer box (tray + sleeve, 2 pieces)', code: 'DRW', group: 'Trays & lid-and-base', tags: 'drawer slide sleeve tray match box two piece gift jewellery sweets premium',  params: { L: num('Length (L)', 120, 20, 1500, 0.5, 'inside, slide direction'), W: num('Width (W)', 80, 20, 1500), H: num('Height (H)', 30, 5, 500), t: COMMON.t, clear: num('Sleeve clearance', 1, 0, 10, 0.25, 'extra room'), glue: num('Glue flap', 15, 5, 50) }, build: drawer },
+  display: { label: 'Counter display tray (with header)', code: 'CDU', group: 'Display boxes', tags: 'display counter pdq shelf ready retail header tray pos',  params: { L: num('Length (L)', 200, 20, 1500), W: num('Depth (W)', 150, 20, 1500), H: num('Front height', 50, 5, 500), header: num('Header height', 140, 5, 1500, 0.5, 'back wall, carries the graphic'), t: COMMON.t }, build: displayTray },
 };
 
 // ---------- size modes ----------
@@ -72,6 +75,8 @@ export function validate(style, p) {
     if (!(Number.isFinite(p[k]) && p[k] >= d.min && p[k] <= d.max)) errs.push(`${d.label} must be ${d.min}–${d.max}${d.count ? '' : ' mm'}`);
   }
   if ((style === 'rte' || style === 'ste' || style === 'autolock') && p.tuck > p.W + p.t) errs.push('Tuck flap must not be deeper than W');
+  if (style === 'hexagon' && p.tuck > (p.S + p.t) * 1.6) errs.push('Tuck flap should not be deeper than 1.6 x S');
+  if (style === 'display' && p.header < p.H) errs.push('Header height must be at least the front height');
   if (['mailer', 'postal', 'fliptop'].includes(style) && p.tuck > p.H * 1.2) errs.push('Front tuck should not be much deeper than H');
   return errs;
 }
@@ -432,6 +437,100 @@ function slotted(p, variant) {
     addFlap(i, false, outer ? D[2] : D[3]);
   });
   return finish(B, 2, { floor: false });
+}
+
+// ---------- specialty: hexagon, drawer, display tray ----------
+const SQ3 = Math.sqrt(3);
+const shiftPts = (pts, dx, dy) => pts.map(q => [q[0] + dx, q[1] + dy]);
+
+// Regular hexagon on base (x, yb)..(x + s, yb), growing in direction dir (-1 up, +1 down).
+function hexOnBase(x, yb, s, dir) {
+  const h = s * SQ3;
+  return [[x, yb], [x + s, yb], [x + 1.5 * s, yb + dir * h / 2], [x + s, yb + dir * h], [x, yb + dir * h], [x - 0.5 * s, yb + dir * h / 2]];
+}
+
+// Hexagon tuck box: 6 panels (60 deg creases) + glue flap; hexagon lid on panel 0 with a tuck into
+// panel 3, hexagon bottom on panel 3 with a tuck into panel 0 (reverse-tuck style).
+function hexagon(p) {
+  const s = p.S + p.t, Hp = p.H + p.t, k = p.tuck, h = s * SQ3;
+  const pieces = [], creases = [], dims = [];
+  pieces.push({ pts: flapOnSide(0, 0, Hp, -1, glueLocal(Hp, p.glue)), label: 'Glue', kind: 'glue' });
+  creases.push({ a: [0, 0], b: [0, Hp], fold: 60 });
+  for (let i = 0; i < 6; i++) {
+    pieces.push({ pts: rect(i * s, 0, s, Hp), label: i === 3 ? 'Front' : i === 0 ? 'Back' : 'Side', kind: 'panel' });
+    if (i) creases.push({ a: [i * s, 0], b: [i * s, Hp], fold: 60 });
+  }
+  const end = (x, top, lid) => {
+    const yb = top ? 0 : Hp, dir = top ? -1 : 1;
+    pieces.push({ pts: hexOnBase(x, yb, s, dir), label: lid ? 'Lid' : 'Bottom', kind: lid ? 'lid' : 'panel' });
+    creases.push({ a: [x, yb], b: [x + s, yb], role: lid ? 'lid' : undefined });
+    pieces.push({ pts: flapOnBase(x, yb + dir * h, s, dir, tuckLocal(s, k)), label: 'Tuck', kind: 'tuck' });
+    creases.push({ a: [x, yb + dir * h], b: [x + s, yb + dir * h], role: lid ? 'tuck' : undefined });
+    dims.push({ a: [x + 1.5 * s, yb], b: [x + 1.5 * s, yb + dir * h], side: 'right', text: h });
+  };
+  end(0, true, true); end(3 * s, false, false);
+  for (let i = 0; i < 6; i++) dims.push({ a: [i * s, Hp], b: [(i + 1) * s, Hp], side: 'bottom', text: s });
+  dims.push({ a: [6 * s, 0], b: [6 * s, Hp], side: 'right', text: Hp });
+  return {
+    dieline: buildDieline(pieces, creases),
+    labels: pieces.map(pc => ({ text: pc.label, at: centroid(pc.pts), kind: pc.kind })),
+    dims,
+    hints: { root: [3.5 * s, Hp / 2], floor: false },
+  };
+}
+
+// Drawer box: open tray (as the tray-with-lid tray) + a 4-panel sleeve open at both ends that the
+// tray slides into along L. Sleeve inside = tray outside + clearance.
+function drawer(p) {
+  const { t, clear } = p;
+  const Lp = p.L + t, Wp = p.W + t, Hp = p.H + t;
+  const tray = trayPiece(Hp, Hp, Lp, Wp, Hp, 'Tray');
+  const Ws = Wp + 2 * t + clear, Hs = Hp + 2 * t + clear;
+  const S = body({ L: Ws - t, W: Hs - t, H: Lp - t, t, glue: p.glue }, ['Top', 'Side', 'Bottom', 'Side']);
+  const dx = Lp + 2 * Hp + 15 + p.glue, dy = Hp;
+  const sp = S.pieces.map(pc => ({ ...pc, label: pc.label === 'Glue' ? 'Sleeve glue' : `Sleeve ${pc.label.toLowerCase()}`, pts: shiftPts(pc.pts, dx, dy) }));
+  const sc = S.creases.map(c => ({ ...c, a: [c.a[0] + dx, c.a[1] + dy], b: [c.b[0] + dx, c.b[1] + dy] }));
+  const sd = S.dims.map(d => ({ ...d, a: [d.a[0] + dx, d.a[1] + dy], b: [d.b[0] + dx, d.b[1] + dy] }));
+  const pieces = [...tray.pieces, ...sp];
+  return {
+    dieline: buildDieline(pieces, [...tray.creases, ...sc]),
+    labels: pieces.map(pc => ({ text: pc.label, at: centroid(pc.pts), kind: pc.kind })),
+    dims: [...tray.dims, ...sd],
+    hints: { root: [Hp + Lp / 2, Hp + Wp / 2], floor: true, parts: 2 },
+  };
+}
+
+// Counter display tray: base, low front wall, tall back header, end walls that slope from the header
+// height down to the front height; corner flaps on front and header tuck inside the end walls.
+function displayTray(p) {
+  const { t } = p;
+  const Lp = p.L + t, Wp = p.W + t, Hf = p.H + t, Hb = p.header + t;
+  const x0 = Hb, y0 = Hb, pieces = [], creases = [], dims = [];
+  const cf = Math.min(Wp * 0.4, Hf * 0.95), tap = Math.min(3, Hf * 0.15);
+  pieces.push({ pts: rect(x0, y0, Lp, Wp), label: 'Base', kind: 'panel' });
+  pieces.push({ pts: rect(x0, y0 - Hb, Lp, Hb), label: 'Header', kind: 'panel' }); creases.push({ a: [x0, y0], b: [x0 + Lp, y0] });
+  pieces.push({ pts: rect(x0, y0 + Wp, Lp, Hf), label: 'Front', kind: 'panel' }); creases.push({ a: [x0, y0 + Wp], b: [x0 + Lp, y0 + Wp] });
+  pieces.push({ pts: [[x0, y0], [x0 - Hb, y0], [x0 - Hf, y0 + Wp], [x0, y0 + Wp]], label: 'End', kind: 'panel' }); creases.push({ a: [x0, y0], b: [x0, y0 + Wp] });
+  pieces.push({ pts: [[x0 + Lp, y0], [x0 + Lp, y0 + Wp], [x0 + Lp + Hf, y0 + Wp], [x0 + Lp + Hb, y0]], label: 'End', kind: 'panel' }); creases.push({ a: [x0 + Lp, y0], b: [x0 + Lp, y0 + Wp] });
+  // header corner flaps: top edge follows the end-wall slope so nothing sticks out
+  const drop = (Hb - Hf) * cf / Wp;
+  const hdr = [[0, 0], [drop, cf], [Hb - tap, cf], [Hb, 0]], frt = [[0, 0], [tap, cf], [Hf, cf], [Hf, 0]];
+  for (const side of [-1, 1]) {
+    const x = side < 0 ? x0 : x0 + Lp;
+    pieces.push({ pts: flapOnSide(x, y0 - Hb, Hb, side, hdr), label: 'Corner', kind: 'flap' }); creases.push({ a: [x, y0 - Hb], b: [x, y0] });
+    pieces.push({ pts: flapOnSide(x, y0 + Wp, Hf, side, frt), label: 'Corner', kind: 'flap' }); creases.push({ a: [x, y0 + Wp], b: [x, y0 + Wp + Hf] });
+  }
+  const xr = x0 + Lp + Hb + 5;
+  dims.push({ a: [x0, y0 - Hb], b: [x0 + Lp, y0 - Hb], side: 'top', text: Lp });
+  dims.push({ a: [xr, y0 - Hb], b: [xr, y0], side: 'right', text: Hb, at: xr });
+  dims.push({ a: [xr, y0], b: [xr, y0 + Wp], side: 'right', text: Wp, at: xr });
+  dims.push({ a: [xr, y0 + Wp], b: [xr, y0 + Wp + Hf], side: 'right', text: Hf, at: xr });
+  return {
+    dieline: buildDieline(pieces, creases),
+    labels: pieces.map(pc => ({ text: pc.label, at: centroid(pc.pts), kind: pc.kind })),
+    dims,
+    hints: { root: [x0 + Lp / 2, y0 + Wp / 2], floor: true },
+  };
 }
 
 function centroid(pts) {

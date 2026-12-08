@@ -91,7 +91,7 @@ test('mailer: double walls roll inside, lid closes to the box size', () => {
 });
 
 test('every style rejects out-of-range sizes', () => {
-  for (const style of Object.keys(STYLES)) assert.throws(() => generate(style, { L: 1 }), /must be/);
+  for (const style of Object.keys(STYLES)) assert.throws(() => generate(style, { L: 1, S: 1 }), /must be/);
 });
 
 test('rsc (0201): one part, all flaps = half width, folds to box size, lid found', () => {
@@ -201,4 +201,33 @@ test('fliptop board compensation: back/tuck in by t, lid in by gap + t, front in
   assert.ok(Math.abs(w('Front') - (300 - 4 * t)) < 1e-6);
   const m = buildModel(toEngineSegments(g.dieline), { rootPoint: { x: g.hints.root[0], y: -g.hints.root[1] } });
   assert.equal(m.roots.length, 1); assert.equal(m.stats.loosePanels, 0);
+});
+
+test('hexagon: one part, folds closed to a hexagonal prism', () => {
+  const p = { S: 40, H: 100, t: 0.5, glue: 15, tuck: 15 };
+  const { m } = model('hexagon', p);
+  assert.equal(m.roots.length, 1); assert.equal(m.stats.loosePanels, 0);
+  const s = p.S + p.t;
+  const [pts] = fold(m, presetAngles(m, 'closed'));
+  near(sorted(size(pts)), sorted([2 * s, s * Math.sqrt(3), p.H + p.t]), 0.05, 'hexagon');
+  const l = findLid(m); assert.ok(l); assert.equal(l.tucks.length, 1);
+});
+
+test('drawer: tray and sleeve, tray fits inside the sleeve', () => {
+  const p = { L: 120, W: 80, H: 30, t: 0.5, clear: 1, glue: 15 };
+  const { m } = model('drawer', p);
+  assert.equal(m.roots.length, 2); assert.equal(m.stats.loosePanels, 0);
+  const parts = fold(m, presetAngles(m, 'closed')).map(size).map(sorted);
+  const tray = [p.L + p.t, p.W + p.t, p.H + p.t], sleeve = [p.L + p.t, p.W + p.t + 2 * p.t + p.clear, p.H + p.t + 2 * p.t + p.clear];
+  const got = parts.sort((a, b) => a[0] + a[1] + a[2] - b[0] - b[1] - b[2]);
+  near(got[0], sorted(tray), 0.05, 'tray'); near(got[1], sorted(sleeve), 0.05, 'sleeve');
+});
+
+test('display tray: header stands taller than the front', () => {
+  const p = { L: 200, W: 150, H: 50, header: 140, t: 0.5 };
+  const { m } = model('display', p);
+  assert.equal(m.roots.length, 1); assert.equal(m.stats.loosePanels, 0);
+  const [pts] = fold(m, presetAngles(m, 'closed'));
+  near(sorted(size(pts)), sorted([p.L + p.t, p.W + p.t, p.header + p.t]), 0.05, 'display');
+  assert.throws(() => generate('display', { ...p, header: 20 }), /Header height/);
 });

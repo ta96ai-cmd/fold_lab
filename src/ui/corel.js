@@ -13,12 +13,19 @@ import {
 import { weld, trim, intersect, contour, erase, joinCurves } from '../corel/shaping.js';
 import { saveDoc, listDocs, getDoc, deleteDoc } from '../corel/store.js';
 import { createPreview } from '../corel/preview3d.js';
+import { exclude, divide, simplifyOverlaps, reduceNodes, buildRegions, regionAt, mergeRegions, punchRegions } from '../corel/pathfinder.js';
+import { traceImage, readDpi } from '../corel/trace.js';
+import { buildEPS, buildHPGL, parseHPGL, DEFAULT_PENS } from '../corel/output.js';
 
 const STORE_KEY = 'foldlab.corel.v2';
 const QUICK_START = `<ol><li><b>Bring in a dieline:</b> in CorelDRAW X7 use File → Publish to PDF, then here File → Import (Ctrl+I).</li><li><b>Ungroup</b> it (Ctrl+U), then set lines to Cut / Crease / Perf / Bleed with the C / C / P / B buttons at the top of the palette.</li>
 <li><b>Edit</b> with the Pick tool (Space), Shape tool (F10), Knife, Virtual segment delete and the Eraser.</li><li><b>Check the box</b> in the Live 3D preview at the top right, or press Fold in 3D.</li>
 <li><b>Save</b> (Ctrl+S) and send it out: Export SVG / DXF, or File → Publish to PDF.</li></ol>`;
-const WHATS_NEW = `<ul><li>CorelDRAW X7 menus: File, Edit, View, Layout, Object, Effects, Bitmaps, Text, Table, Tools, Window, Help — with submenus and the same shortcuts.</li>
+const WHATS_NEW = `<ul><li><b>New:</b> Bitmaps → Outline Trace / Centerline Trace — turn a scan or photo (PNG/JPG) of a dieline into editable lines. Colours become Cut / Crease / Perf / Bleed.</li>
+<li><b>New:</b> Shape Builder tool — click or drag across the areas between lines (panels, windows) to make a closed shape; Alt+drag to punch that area out.</li>
+<li><b>New:</b> Object → Shaping: Simplify, Exclude, Divide; Object → Reduce Nodes.</li>
+<li><b>New:</b> File → Export For: EPS (spot colours CutContour / Crease), AI (PDF-compatible) and PLT for sample-cutting tables and plotters (creases first, inside cuts first, shortest travel).</li>
+<li>CorelDRAW X7 menus: File, Edit, View, Layout, Object, Effects, Bitmaps, Text, Table, Tools, Window, Help — with submenus and the same shortcuts.</li>
 <li>Publish to PDF and Print at true page size.</li><li>View modes: Simple Wireframe, Wireframe, Draft, Normal, Enhanced; Full-screen Preview (F9).</li>
 <li>Copy Properties From, Clone, Repeat (Ctrl+R), Undo Manager, Reverse Order, Front/Back Minus, Create Boundary, Convert Outline to Object (Ctrl+Shift+Q).</li>
 <li>Object Properties (Alt+Enter), Options (Ctrl+J), Document Properties, Text Statistics, Find and Replace, Change Case.</li>
@@ -42,6 +49,7 @@ const ICONS = {
   knife: I('<path d="M4 16 14 6l2 2L6 18z"/><path d="M14 6l2-2"/>'),
   vsd: I('<path d="M2 10h16"/><path d="M8 6l4 8M12 6l-4 8" stroke-width="1.8"/>'),
   eraser: I('<path d="M5 13l6-6 5 5-6 6H6z"/><path d="M8 10l5 5"/>'),
+  builder: I('<rect x="3" y="3" width="9" height="9"/><circle cx="12" cy="12" r="5"/><path d="M8.5 12h2.5v-2.5" fill="currentColor" fill-opacity=".5"/>'),
   zoom: I('<circle cx="9" cy="9" r="5"/><path d="M13 13l4 4M7 9h4M9 7v4"/>'),
   hand: I('<path d="M7 11V5.5a1 1 0 0 1 2 0V10m0-5V4a1 1 0 0 1 2 0v6m0-5a1 1 0 0 1 2 0v5m0-3a1 1 0 0 1 2 0v5c0 3-2 5-5 5s-4-1-5-3l-2-3a1 1 0 0 1 2-1l1 1"/>'),
   freehand: I('<path d="M3 14c3-8 6 4 9-4s4-2 5 0"/>'),
@@ -66,7 +74,7 @@ const ICONS = {
 };
 const TOOLS = [
   ['pick', 'Pick tool', 'Space'], ['shape', 'Shape tool', 'F10'], '|',
-  ['knife', 'Knife tool', ''], ['vsd', 'Virtual segment delete', ''], ['eraser', 'Eraser tool', 'X'], '|',
+  ['knife', 'Knife tool', ''], ['vsd', 'Virtual segment delete', ''], ['eraser', 'Eraser tool', 'X'], ['builder', 'Shape Builder tool', 'Shift+M'], '|',
   ['zoom', 'Zoom tool', 'Z'], ['hand', 'Pan tool', 'H'], '|',
   ['freehand', 'Freehand tool', 'F5'], ['line2', '2-point line tool', ''], ['bezier', 'Bezier tool', ''], ['dim', 'Dimension tool', ''], '|',
   ['rect', 'Rectangle tool', 'F6'], ['ellipse', 'Ellipse tool', 'F7'], ['polygon', 'Polygon tool', 'Y'], '|',
@@ -79,6 +87,7 @@ const TOOL_HINTS = {
   knife: 'Drag across lines to cut them (or click two points)',
   vsd: 'Click a line to delete the part between its intersections',
   eraser: 'Drag over lines to erase them',
+  builder: 'Click or drag across areas between lines to make a closed shape (current line type) · Alt+drag to punch the area out',
   zoom: 'Click to zoom in · Shift+click or right-click to zoom out · drag a box to zoom to it',
   hand: 'Drag to pan',
   freehand: 'Drag to draw · or click start and click end for a straight line',
@@ -98,7 +107,7 @@ const DOCKS = [['preview', 'Live 3D Preview'], ['file', 'Dieline File'], ['objec
 // Same menus as CorelDRAW X7. Items Fold Lab cannot do are shown greyed out, as CorelDRAW does for unavailable commands.
 const MENUS = [
   ['file', 'File', ['new', NA('New from Template…'), 'open', SUB('Open Recent', ['recent']), '-', 'close', 'closeAll', '-', 'save', 'saveAs', NA('Save as Template…'), 'revert', '-',
-    NA('Acquire Image'), NA('Search Content'), 'import', 'exportSvg', SUB('Export For', ['exportSvg', 'exportDxf', 'publishPdf', 'saveFile']), SUB('Send To', ['fold']), '-',
+    'traceImport', NA('Search Content'), 'import', 'exportSvg', SUB('Export For', ['exportSvg', 'exportDxf', 'exportEps', 'exportAi', 'publishPdf', 'exportPlt', 'saveFile']), SUB('Send To', ['fold', 'exportPlt']), '-',
     'publishPdf', NA('Publish Page to ConceptShare…'), '-', 'print', NA('Print Merge'), 'printPreview', NA('Collect For Output…'), '-', 'docProps', '-', 'exit']],
   ['edit', 'Edit', ['undo', 'redo', 'repeat', 'undoManager', '-', 'cut', 'copy', 'paste', NA('Paste Special…'), 'delete', '-', 'duplicate', 'clone', 'copyProps', 'stepRepeat', '-',
     SUB('Select All', ['selAllObjects', 'selAllText', 'selectAllNodes']), SUB('Find and Replace', ['find_cut', 'find_crease', 'find_perf', 'find_bleed', '-', 'findText', 'replaceText'])]],
@@ -112,12 +121,12 @@ const MENUS = [
     SUB('Align and Distribute', ['alignLeft', 'alignRight', 'alignTop', 'alignBottom', 'alignCx', 'alignCy', '-', 'alignPage', '-', 'distCx', 'distGx', 'distCy', 'distGy', '-', 'alignDock']),
     SUB('Order', ['toFront', 'toBack', 'forward', 'backward', '-', 'reverseOrder']), '-', 'combine', 'breakApart', '-',
     SUB('Group', ['group', 'ungroup', 'ungroupAll']), SUB('Lock', ['lockObj', 'unlockAll']),
-    SUB('Shaping', ['weld', 'trim', 'intersect', '-', 'frontMinusBack', 'backMinusFront', 'createBoundary', '-', 'shapingDock']), '-',
-    'convertCurves', 'convertOutline', 'joinCurvesDock', 'closePath', '-', 'mirrorH', 'mirrorV', '-', NA('Overprint Fill'), NA('Overprint Outline'), NA('Object Hinting'), '-', 'objProps', 'objectManager']],
+    SUB('Shaping', ['weld', 'trim', 'intersect', 'simplifyOv', '-', 'frontMinusBack', 'backMinusFront', '-', 'exclude', 'divide', 'createBoundary', '-', 'builderTool', 'shapingDock']), '-',
+    'convertCurves', 'convertOutline', 'joinCurvesDock', 'closePath', 'reduceNodes', '-', 'mirrorH', 'mirrorV', '-', NA('Overprint Fill'), NA('Overprint Outline'), NA('Object Hinting'), '-', 'objProps', 'objectManager']],
   ['effects', 'Effects', [NA('Adjust'), NA('Transform'), NA('Correction'), '-', NA('Artistic Media'), NA('Blend'), 'contourDock', NA('Envelope', 'Ctrl+F7'), NA('Extrude'), NA('Bevel'), NA('Lens', 'Alt+F3'), '-',
     NA('Add Perspective…'), 'clearEffect', NA('Copy Effect'), NA('Clone Effect'), '-', 'filletDock', 'bleed3', '-', NA('Rollover')]],
   ['bitmaps', 'Bitmaps', [NA('Convert to Bitmap…'), '-', NA('Auto Adjust'), NA('Image Adjustment Lab…'), NA('Straighten Image…'), '-', NA('Edit Bitmap…'), NA('Crop Bitmap'), NA('Resample…'), NA('Mode'), NA('Inflate Bitmap'), NA('Bitmap Color Mask'), '-',
-    NA('Break Link'), NA('Update from Link'), '-', NA('Quick Trace'), NA('Centerline Trace'), NA('Outline Trace'), '-', NA('3D Effects'), NA('Art Strokes'), NA('Blur'), NA('Camera'), NA('Color Transform'),
+    NA('Break Link'), NA('Update from Link'), '-', 'quickTrace', 'centerTrace', 'outlineTrace', '-', NA('3D Effects'), NA('Art Strokes'), NA('Blur'), NA('Camera'), NA('Color Transform'),
     NA('Contour'), NA('Creative'), NA('Custom'), NA('Distort'), NA('Noise'), NA('Sharpen'), NA('Texture'), '-', NA('Plug-Ins')]],
   ['text', 'Text', ['textProps', NA('Tabs…'), NA('Columns…'), NA('Bullets…'), NA('Drop Cap…'), NA('Font Playground'), '-', 'editText', NA('Insert Character', 'Ctrl+F11'), NA('Insert Formatting Code'), '-',
     NA('Convert', 'Ctrl+F8'), NA('Show Non-Printing Characters'), '-', NA('Paragraph Text Frame'), '-', NA('Fit Text to Path'), NA('Straighten Text'), NA('Align To Baseline', 'Alt+F12'), NA('Align To Baseline Grid'), '-',
@@ -223,7 +232,7 @@ const TEMPLATE = `
 <div class="cr-status"><span class="cr-pgnav" title="Fold Lab drawings have one page">◂ 1 of 1 ▸ <b>Page 1</b></span><span data-r="pos"></span><span data-r="info"></span><span data-r="lineinfo"></span></div>
 <div class="cr-pop" data-r="pop" hidden></div>
 <div class="cr-modal" data-r="modal" hidden></div>
-<input type="file" data-r="file" accept=".pdf,.ai,.svg,.dxf,.cdr,.foldlab,application/pdf,image/svg+xml" hidden>`;
+<input type="file" data-r="file" accept=".pdf,.ai,.svg,.dxf,.plt,.hpgl,.cdr,.foldlab,.png,.jpg,.jpeg,.bmp,.gif,.webp,application/pdf,image/svg+xml,image/png,image/jpeg" hidden>`;
 
 export function initCorel({ onFold } = {}) {
   const root = document.getElementById('corelApp');
@@ -608,6 +617,12 @@ export function initCorel({ onFold } = {}) {
     if (T === 'line2') { drag = { mode: 'line2', a: { x: q.x, y: q.y } }; st.draft = { line: [q, q] }; return; }
     if (T === 'knife') { drag = { mode: 'knife', a: st.draft && st.draft.knifeA ? st.draft.knifeA : { x: q.x, y: q.y }, startP: p }; return; }
     if (T === 'eraser') { drag = { mode: 'erase', pts: [p] }; st.draft = { erase: [p] }; renderCanvas(); return; }
+    if (T === 'builder') {
+      const rg = builderRegions(); if (!rg) return;
+      const f = regionAt(rg, p);
+      drag = { mode: 'builder', faces: f ? [f] : [], alt: e.altKey };
+      st.builderPick = drag.faces; renderCanvas(); return;
+    }
     if (T === 'vsd') {
       const h = hitShape(D.shapes, p, tol, s => isEditable(s) && isPath(s));
       if (!h || h.inside) return;
@@ -642,6 +657,7 @@ export function initCorel({ onFold } = {}) {
     const d = drag;
     if (!d) {
       st.hoverSnap = ['freehand', 'line2', 'bezier', 'dim', 'rect', 'ellipse', 'polygon', 'knife'].includes(st.tool) ? snapPoint(p) : null;
+      if (st.tool === 'builder') { const rg = builderRegions(true); st.builderHover = rg ? regionAt(rg, p) : null; }
       if (st.tool === 'vsd') { const vh = hitShape(D.shapes, p, 6 * k, s => isEditable(s) && isPath(s)); st.vsdHover = vh && !vh.inside ? vh : null; }
       renderCanvas();
       return;
@@ -776,6 +792,7 @@ export function initCorel({ onFold } = {}) {
         break;
       }
       case 'erase': { d.pts.push(p); st.draft = { erase: d.pts }; break; }
+      case 'builder': { const rg = builderRegions(true), f = rg && regionAt(rg, p); if (f && !d.faces.includes(f)) d.faces.push(f); st.builderPick = d.faces; st.builderHover = f; break; }
       case 'bezdrag': {
         const nodes = st.draft && st.draft.bez;
         if (!nodes) break;
@@ -880,6 +897,23 @@ export function initCorel({ onFold } = {}) {
         }
         if (rm.length) { commit({ shapes: replaced(rm, add) }, add.map(s => s.id)); msg(`Knife: cut ${rm.length} object${rm.length > 1 ? 's' : ''} into ${add.length} pieces.`); return; }
         break;
+      }
+      case 'builder': {
+        st.builderPick = null;
+        if (!d.faces.length) break;
+        if (d.alt || (e && e.altKey)) {
+          const res = punchRegions(D.shapes.filter(z => isEditable(z) && isPath(z)), d.faces);
+          if (!res) { msg('Alt+drag punches an area out of closed shapes only — nothing closed covers it.'); break; }
+          commit({ shapes: replaced(res.remove, res.add) }, res.add.map(z => z.id));
+          msg(`Shape Builder: punched ${d.faces.length} area${d.faces.length > 1 ? 's' : ''} out.`);
+          return;
+        }
+        const add = mergeRegions(d.faces, { line: st.lineType, layer: D.active });
+        if (!add.length) break;
+        commit({ shapes: [...D.shapes, ...add] }, add.map(z => z.id));
+        const a = d.faces.reduce((t, f) => t + f.area, 0);
+        msg(`Shape Builder: new closed ${LINE_TYPES[st.lineType].label} shape from ${d.faces.length} area${d.faces.length > 1 ? 's' : ''} (${(a / 100).toFixed(1)} cm²).`);
+        return;
       }
       case 'erase': {
         st.draft = null;
@@ -1133,6 +1167,139 @@ export function initCorel({ onFold } = {}) {
     commit({ shapes: [...D.shapes, ...res.map(s => ({ ...s, layer: ss[0].layer, gid, link }))] }, res.map(s => s.id));
     msg('Live contour: it follows the original when you edit it. Break Apart (Ctrl+K) makes it a normal object.');
   }
+  // ---------- Shape Builder ----------
+  let regionCache = { key: null, regions: null };
+  function builderRegions(quiet) {
+    if (regionCache.key === D.shapes && regionCache.regions) return regionCache.regions;
+    try {
+      regionCache = { key: D.shapes, regions: buildRegions(D.shapes.filter(z => isVisible(z) && isPath(z))) };
+      if (!regionCache.regions.length && !quiet) msg('Shape Builder: no closed areas yet — lines must meet or cross to enclose an area.');
+    } catch (err) { regionCache = { key: D.shapes, regions: [] }; if (!quiet) msg(err.message, 'err'); }
+    return regionCache.regions;
+  }
+  function pathfinderCmd(fn, name) {
+    const res = fn(pathSel());
+    if (!res || !res.add.length) return msg(`${name} needs two or more overlapping closed shapes.`, 'err');
+    const layer = pathSel()[0].layer || D.active;
+    commit({ shapes: replaced(res.remove, res.add.map(z => ({ ...z, layer }))) }, res.add.map(z => z.id));
+    msg(`${name}: ${res.remove.length} → ${res.add.length} object${res.add.length === 1 ? '' : 's'}.`);
+  }
+  function reduceNodesDialog() {
+    const ss = pathSel(), before = ss.reduce((t, z) => t + z.pts.length, 0);
+    const m = modal(`<b>Reduce Nodes</b><p class="hint">${ss.length} object${ss.length === 1 ? '' : 's'}, ${before} nodes. Removes nodes that do not change the shape by more than the tolerance.</p>
+      <label class="field lbl2">Tolerance (mm)<input class="cr-in" type="number" step="0.05" min="0.01" value="0.1" data-r="tol"></label>
+      <label class="field lbl2"><input type="checkbox" data-r="sm"> Smooth curves (corners stay sharp)</label>
+      <div class="hint" data-r="res"></div><div class="row"><button class="btn primary" data-ok>OK</button><button class="btn" data-no>Cancel</button></div>`);
+    const get = () => { const tol = Math.max(0.01, +m.querySelector('[data-r="tol"]').value || 0.1), sm = m.querySelector('[data-r="sm"]').checked; return ss.map(z => reduceNodes(z, tol, sm)); };
+    const show = () => { const r = get(); m.querySelector('[data-r="res"]').textContent = `${before} → ${r.reduce((t, z) => t + z.pts.length, 0)} nodes`; };
+    m.querySelectorAll('input').forEach(i => { i.oninput = show; i.onkeydown = ev => ev.stopPropagation(); });
+    show();
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelector('[data-ok]').onclick = () => { const r = get(), byId2 = new Map(r.map(z => [z.id, z])); closeModal(); commit({ shapes: D.shapes.map(z => byId2.get(z.id) || z) }); };
+  }
+  // ---------- Image Trace ----------
+  function pickImage(mode, quick) {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = 'image/png,image/jpeg,image/bmp,image/gif,image/webp,.png,.jpg,.jpeg,.bmp,.gif,.webp';
+    inp.onchange = () => inp.files[0] && traceDialog(inp.files[0], mode, quick);
+    inp.click();
+  }
+  async function loadPixels(file, maxPx = 9e6) {
+    const bmp = await createImageBitmap(file);
+    const sc = Math.min(1, Math.sqrt(maxPx / (bmp.width * bmp.height)));
+    const w = Math.max(1, Math.round(bmp.width * sc)), h = Math.max(1, Math.round(bmp.height * sc));
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(bmp, 0, 0, w, h);
+    return { img: g.getImageData(0, 0, w, h), scale: sc, srcW: bmp.width, srcH: bmp.height, url: c.toDataURL('image/jpeg', 0.7) };
+  }
+  async function traceDialog(file, mode = 'centerline', quick = false) {
+    let px;
+    try { msg(`Reading ${file.name}…`); px = await loadPixels(file); msg(''); } catch (err) { return msg(`Could not read ${file.name}: ${err.message}`, 'err'); }
+    let fileDpi = null;
+    try { fileDpi = readDpi(await file.slice(0, 256 * 1024).arrayBuffer()); } catch { /* unreadable header */ }
+    const o = { mode, colors: 'colors', dpi: fileDpi && fileDpi >= 30 ? fileDpi : 300, threshold: '', detail: 1, smooth: true, speck: 12 };
+    const widthMM = () => (px.srcW / o.dpi) * 25.4;
+    const run = () => traceImage(px.img, { mode: o.mode, colors: o.colors, threshold: o.threshold === '' ? null : +o.threshold, mmPerPx: widthMM() / px.img.width, tolerance: +o.detail, smooth: o.smooth, minSpeck: +o.speck, layer: D.active });
+    const insert = res => {
+      if (!res.shapes.length) return msg('Trace found no lines. Try Black & white with a higher threshold, or Outline Trace.', 'err');
+      let ns = normalize(res.shapes, 10);
+      const b = bboxOf(ns), fresh = !D.shapes.length;
+      if (fresh) D.page = { w: Math.max(D.page.w, Math.ceil(b.w + 20)), h: Math.max(D.page.h, Math.ceil(b.h + 20)) };
+      else { const dx = (D.page.w - b.w) / 2 - b.x, dy = (D.page.h - b.h) / 2 - b.y; ns = ns.map(z => translateShape(z, dx, dy)); }
+      const gid = 'g' + uid(); ns = ns.map(z => ({ ...z, gid }));
+      if (fresh) D.name = file.name.replace(/\.[^.]+$/, '');
+      setTool('pick');
+      commit({ shapes: [...D.shapes, ...ns] }, ns.map(z => z.id));
+      if (fresh) zoomAll();
+      msg(`Traced ${ns.length} lines · ${b.w.toFixed(1)} × ${b.h.toFixed(1)} mm (grouped — Ctrl+U to ungroup). ${res.info.filter(i => i.count).map(i => `${i.name} → ${LINE_TYPES[i.line].label} (${i.count})`).join(', ')}. Check the size against a known panel.`);
+    };
+    if (quick) return insert(run());
+    const m = modal(`<b>${o.mode === 'outline' ? 'Outline' : 'Centerline'} Trace — ${esc(file.name)}</b>
+      <div class="cr-trace" style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap"><div class="cr-trace-v" data-r="tv" style="position:relative;width:440px;height:300px;background:#fff;border:1px solid #444;overflow:hidden"></div>
+      <div class="cr-trace-o" style="display:grid;gap:6px;min-width:230px">
+      <label class="field lbl2">Trace type<select class="cr-in" data-o="mode"><option value="centerline">Centerline (thin lines → single lines)</option><option value="outline">Outline (filled areas → closed shapes)</option></select></label>
+      <label class="field lbl2">Colours<select class="cr-in" data-o="colors"><option value="colors">By colour → Cut / Crease / Perf / Bleed</option><option value="bw">Black &amp; white (all one line type)</option></select></label>
+      <label class="field lbl2">Threshold (B&amp;W, blank = auto)<input class="cr-in" type="number" min="0" max="255" data-o="threshold" placeholder="auto"></label>
+      <label class="field lbl2">Image resolution (dpi)${fileDpi ? ` — file says ${fileDpi}` : ' — not in file, 300 assumed'}<input class="cr-in" type="number" min="10" max="4800" data-o="dpi"></label>
+      <div class="hint" data-r="size"></div>
+      <label class="field lbl2">Detail (lower = more nodes)<input class="cr-in" type="range" min="0.3" max="4" step="0.1" data-o="detail"></label>
+      <label class="field lbl2">Remove specks smaller than (px)<input class="cr-in" type="number" min="0" max="5000" data-o="speck"></label>
+      <label class="field lbl2"><input type="checkbox" data-o="smooth"> Smooth curves (corners stay sharp)</label>
+      <div class="hint" data-r="stat"></div></div></div>
+      <div class="row"><button class="btn primary" data-ok>OK</button><button class="btn" data-no>Cancel</button></div>`);
+    m.firstElementChild.style.width = 'min(760px, 96%)'; m.firstElementChild.style.maxHeight = '92%';
+    const el = k2 => m.querySelector(`[data-o="${k2}"]`);
+    for (const k2 of Object.keys(o)) { const e2 = el(k2); if (!e2) continue; if (e2.type === 'checkbox') e2.checked = o[k2]; else e2.value = o[k2]; }
+    let last = null, t = 0;
+    const preview = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const t0 = performance.now();
+        try { last = run(); } catch (err) { m.querySelector('[data-r="stat"]').textContent = err.message; return; }
+        const W = px.img.width, H = px.img.height, k2 = widthMM() / W, fit = Math.min(440 / W, 300 / H);
+        const paths = last.shapes.map(z => `<path d="${toD(z)}" fill="none" stroke="${z.color || LINE_TYPES[z.line].color}" stroke-width="${1.2 / fit * k2}" vector-effect="non-scaling-stroke"/>`).join('');
+        m.querySelector('[data-r="tv"]').innerHTML = `<img src="${px.url}" style="position:absolute;left:0;top:0;width:${W * fit}px;height:${H * fit}px;opacity:.35"><svg style="position:absolute;left:0;top:0" width="${W * fit}" height="${H * fit}" viewBox="0 0 ${W * k2} ${H * k2}">${paths}</svg>`;
+        m.querySelector('[data-r="stat"]').innerHTML = `${last.shapes.length} lines, ${last.shapes.reduce((a, z) => a + z.pts.length, 0)} nodes · ${Math.round(performance.now() - t0)} ms<br>` + last.info.filter(i => i.count).map(i => `<span style="color:${i.hex === '#000000' ? 'inherit' : i.hex}">■</span> ${i.name} → ${LINE_TYPES[i.line].label}: ${i.count}`).join('<br>');
+      }, 150);
+      m.querySelector('[data-r="size"]').textContent = `Size: ${widthMM().toFixed(1)} × ${((px.srcH / o.dpi) * 25.4).toFixed(1)} mm${px.scale < 1 ? ` (traced at ${Math.round(px.scale * 100)}% — large image)` : ''}`;
+    };
+    m.querySelectorAll('[data-o]').forEach(e2 => {
+      e2.onkeydown = ev => ev.stopPropagation();
+      e2.oninput = e2.onchange = () => { const k2 = e2.dataset.o; o[k2] = e2.type === 'checkbox' ? e2.checked : e2.value; if (k2 === 'dpi') o.dpi = Math.max(10, +e2.value || 300); preview(); };
+    });
+    preview();
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelector('[data-ok]').onclick = () => { clearTimeout(t); const res = last || run(); closeModal(); insert(res); };
+  }
+  // ---------- Cutting plotter (HP-GL / PLT) ----------
+  function plotterDialog() {
+    let pens = { ...DEFAULT_PENS };
+    try { pens = { ...pens, ...JSON.parse(localStorage.getItem('foldlab-corel-pens') || '{}') }; } catch { /* storage off */ }
+    const o = { creaseFirst: true, insideFirst: true, optimise: true, mirror: false };
+    const m = modal(`<b>Cutting Plotter (PLT / HP-GL)</b>
+      <p class="hint">For sample-cutting tables and plotters (Kongsberg, Zünd, Graphtec, Summa…). Set the pen / tool number your cutter uses for each line type — 0 = do not send.</p>
+      <div style="display:grid;grid-template-columns:auto 70px;gap:4px 10px;align-items:center">${['cut', 'crease', 'perf', 'bleed'].map(t2 => `<span><span style="color:${LINE_TYPES[t2].color}">■</span> ${LINE_TYPES[t2].label}</span><input class="cr-in" type="number" min="0" max="16" data-pen="${t2}" value="${pens[t2]}">`).join('')}</div>
+      <label class="field lbl2"><input type="checkbox" data-o="creaseFirst" checked> Creases and perfs before cuts</label>
+      <label class="field lbl2"><input type="checkbox" data-o="insideFirst" checked> Inside cuts (windows, holes) before the outline</label>
+      <label class="field lbl2"><input type="checkbox" data-o="optimise" checked> Shortest travel between lines</label>
+      <label class="field lbl2"><input type="checkbox" data-o="mirror"> Mirror (cutting from the back of the board)</label>
+      <div class="hint" data-r="stat"></div>
+      <div class="row"><button class="btn primary" data-ok>Save .plt</button><button class="btn" data-no>Cancel</button></div>`);
+    const build = () => buildHPGL(visibleShapes(), { pens, toolOrder: o.creaseFirst ? ['crease', 'perf', 'cut'] : ['cut', 'crease', 'perf'], insideFirst: o.insideFirst, optimise: o.optimise, mirror: o.mirror });
+    const show = () => { const r = build(); m.querySelector('[data-r="stat"]').textContent = `${r.jobs} lines · ${(r.cutLen / 1000).toFixed(2)} m of cutting/creasing · ${(r.travel / 1000).toFixed(2)} m travel · ${r.size.w.toFixed(1)} × ${r.size.h.toFixed(1)} mm`; };
+    m.querySelectorAll('[data-pen]').forEach(i => { i.onkeydown = ev => ev.stopPropagation(); i.oninput = () => { pens[i.dataset.pen] = Math.max(0, Math.min(16, i.value | 0)); show(); }; });
+    m.querySelectorAll('[data-o]').forEach(i => { i.onchange = () => { o[i.dataset.o] = i.checked; show(); }; });
+    show();
+    m.querySelector('[data-no]').onclick = closeModal;
+    m.querySelector('[data-ok]').onclick = () => {
+      const r = build();
+      try { localStorage.setItem('foldlab-corel-pens', JSON.stringify(pens)); } catch { /* storage off */ }
+      closeModal();
+      download(new Blob([r.text], { type: 'application/vnd.hp-hpgl' }), `${exportName()}.plt`);
+      msg(`PLT saved: ${r.jobs} lines, ${(r.cutLen / 1000).toFixed(2)} m. Pens: ${Object.entries(pens).filter(([, v]) => v).map(([k2, v]) => `${LINE_TYPES[k2].label}=P${v}`).join(', ')}. Units 40 per mm, origin bottom-left.`);
+    };
+  }
   function exportName() { return safeName(D.name || 'dieline'); }
   function visibleShapes() { return D.shapes.filter(isVisible); }
 
@@ -1140,6 +1307,18 @@ export function initCorel({ onFold } = {}) {
     new: { label: 'New', key: 'Ctrl+N', run: () => { if (D.shapes.length || D.guides.h.length || D.guides.v.length) { commit({ shapes: [], guides: { h: [], v: [] } }, []); } D.name = 'dieline'; D.docId = null; D.dirty = false; save(); updateTitle(); msg(''); zoomPage(); } },
     import: { label: 'Import…', key: 'Ctrl+I', run: () => R('file').click() },
     exportSvg: { label: 'Export SVG…', key: 'Ctrl+E', en: () => visibleShapes().length, run: () => download(new Blob([buildSVG(visibleShapes())], { type: 'image/svg+xml' }), `${exportName()}.svg`) },
+    exportEps: { label: 'Export EPS…', en: () => visibleShapes().length, run: () => { download(new Blob([buildEPS(visibleShapes(), { page: D.page, title: D.name || 'dieline' })], { type: 'application/postscript' }), `${exportName()}.eps`); msg('EPS saved: lines are spot colours CutContour / Crease / Perforation / Bleed. In CorelDRAW X7 use File → Import.'); } },
+    exportAi: { label: 'Export AI (PDF-compatible)…', en: () => visibleShapes().length, run: () => publishPDF('ai') },
+    exportPlt: { label: 'Cutting Plotter (PLT)…', en: () => visibleShapes().some(isPath), run: () => plotterDialog() },
+    traceImport: { label: 'Import Bitmap and Trace…', run: () => pickImage('centerline') },
+    quickTrace: { label: 'Quick Trace…', run: () => pickImage('centerline', true) },
+    centerTrace: { label: 'Centerline Trace…', run: () => pickImage('centerline') },
+    outlineTrace: { label: 'Outline Trace…', run: () => pickImage('outline') },
+    simplifyOv: { label: 'Simplify', en: need(2), run: () => pathfinderCmd(simplifyOverlaps, 'Simplify') },
+    exclude: { label: 'Exclude (XOR)', en: need(2), run: () => pathfinderCmd(exclude, 'Exclude') },
+    divide: { label: 'Divide', en: need(2), run: () => pathfinderCmd(divide, 'Divide') },
+    builderTool: { label: 'Shape Builder Tool', key: 'Shift+M', run: () => setTool('builder') },
+    reduceNodes: { label: 'Reduce Nodes…', en: () => pathSel().length, run: () => reduceNodesDialog() },
     exportDxf: { label: 'Export DXF…', en: () => visibleShapes().length, run: () => download(new Blob([buildDXF(visibleShapes())], { type: 'application/dxf' }), `${exportName()}.dxf`) },
     fold: { label: 'Fold in 3D →', en: () => visibleShapes().some(isPath), run: () => onFold && onFold(buildSVG(visibleShapes().filter(isPath), { dims: false, texts: false, typeColors: true }), `${exportName()}.svg`) },
     open: { label: 'Open…', key: 'Ctrl+O', run: () => openDialog() },
@@ -1372,7 +1551,7 @@ export function initCorel({ onFold } = {}) {
     hints: { label: 'Hints', on: () => st.hints, run: () => { st.hints = !st.hints; propKey = ''; update(); } },
     quickStart: { label: 'Quick Start Guide…', run: () => infoDialog('Quick Start Guide', QUICK_START) },
     whatsNew: { label: "What's New?…", run: () => infoDialog("What's New in the Corel tab", WHATS_NEW) },
-    about: { label: 'About Fold Lab Corel…', run: () => infoDialog('About', '<p>Fold Lab — Corel tab. A CorelDRAW X7-style dieline editor for Navratan Offset, built into Fold Lab.</p><p class="hint">Bitmap, table, barcode, PowerClip and lens functions are shown greyed out: Fold Lab works with vector dielines only.</p>') },
+    about: { label: 'About Fold Lab Corel…', run: () => infoDialog('About', '<p>Fold Lab — Corel tab. A CorelDRAW X7-style dieline editor for Navratan Offset, built into Fold Lab.</p><p class="hint">Bitmap, table, barcode, PowerClip and lens functions are shown greyed out: Fold Lab works with vector dielines only.</p><p class="hint">Image Trace, Shape Builder, Pathfinder extras, EPS and PLT output follow ideas from VectorCraft by the ArtCraft team (MIT / Apache-2.0).</p>') },
   };
   for (const [id, label] of DOCKS) CMD['dock_' + id] = { label, on: () => root.querySelector(`[data-dock="${id}"]`).open, run: () => { const d = root.querySelector(`[data-dock="${id}"]`); if (d.open) d.open = false; else openDock(id); update(); } };
   for (const [m, label] of [['simple', 'Simple Wireframe'], ['wire', 'Wireframe'], ['draft', 'Draft'], ['normal', 'Normal'], ['enhanced', 'Enhanced']]) CMD['vm' + m[0].toUpperCase() + m.slice(1)] = { label, on: () => st.viewMode === m, run: () => { st.viewMode = m; update(); } };
@@ -1560,6 +1739,7 @@ export function initCorel({ onFold } = {}) {
       try { const data = JSON.parse(await f.text()); if (data.foldlab !== 'corel') throw new Error('Not a Fold Lab drawing.'); return loadDocData(data, data.name || f.name.replace(/\.foldlab$/i, ''), null); }
       catch (e) { return msg(e.message, 'err'); }
     }
+    if (/\.(png|jpe?g|bmp|gif|webp)$/.test(n) || /^image\/(png|jpeg|bmp|gif|webp)$/.test(f.type)) return traceDialog(f);
     if (n.endsWith('.cdr')) return msg("CorelDRAW .cdr files can't be opened in the browser. In CorelDRAW X7 use File → Publish to PDF (or Export → SVG / DXF) and import that file.", 'err');
     try {
       let list, extra = '';
@@ -1570,7 +1750,11 @@ export function initCorel({ onFold } = {}) {
         if (pages > 1) extra = ` Only page 1 of ${pages} was used.`;
       } else if (n.endsWith('.svg') || f.type === 'image/svg+xml') list = importSVG(await f.text(), D.active);
       else if (n.endsWith('.dxf')) list = importDXF(await f.text(), D.active);
-      else return msg(`${f.name}: please use a PDF, SVG or DXF file.`, 'err');
+      else if (/\.(plt|hpgl)$/.test(n)) {
+        const penLine = Object.fromEntries(Object.entries(DEFAULT_PENS).filter(([, v]) => v).map(([k, v]) => [v, k]));
+        list = parseHPGL(await f.text()).map(pl => ({ id: uid(), line: penLine[pl.pen] || 'cut', layer: D.active, pts: pl.pts, closed: false }));
+      }
+      else return msg(`${f.name}: please use a PDF, SVG, DXF or PLT file — or a PNG / JPG image to trace.`, 'err');
       if (!list.length) return msg(`No lines found in ${f.name}.`, 'err');
       const fresh = !D.shapes.length;
       let ns = normalize(list, 10);
@@ -1610,6 +1794,7 @@ export function initCorel({ onFold } = {}) {
     if (e.key === 'Escape') { closePop(); if (drag) return; if (st.draft) st.draft = null; else if (st.nodeSel.length) st.nodeSel = []; else setSel([]); st.freeStart = null; return update(); }
     if (e.key === 'Enter' && st.draft && st.draft.bez) { e.preventDefault(); return finishBezier(false); }
     if (name === 'Space') { e.preventDefault(); if (st.tool !== 'pick') { st.prevTool = st.tool; setTool('pick'); } else if (st.prevTool) setTool(st.prevTool); return; }
+    if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && name === 'M') { e.preventDefault(); return setTool('builder'); }
     if (TOOL_KEYS[name]) { e.preventDefault(); return setTool(TOOL_KEYS[name]); }
     const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
     if (arrows) {
@@ -1745,6 +1930,11 @@ export function initCorel({ onFold } = {}) {
       }
     }
     if (st.freeStart && st.hover && T === 'freehand') { const hv = st.hoverSnap || st.hover; pv(`M${st.freeStart.x} ${st.freeStart.y}L${hv.x} ${hv.y}`, ' stroke-opacity=".6"'); }
+    if (T === 'builder') {
+      const fd = f => f.rings.map(r => 'M' + r.map(q => `${q.x} ${q.y}`).join('L') + 'Z').join('');
+      if (st.builderHover && !(st.builderPick || []).includes(st.builderHover)) o.push(`<path d="${fd(st.builderHover)}" fill="${AC}" fill-opacity=".14" fill-rule="evenodd" stroke="${AC}" stroke-width="${k}" stroke-dasharray="${3 * k} ${2 * k}"/>`);
+      for (const f of st.builderPick || []) o.push(`<path d="${fd(f)}" fill="${drag && drag.alt ? '#ff4d4d' : AC}" fill-opacity=".32" fill-rule="evenodd"/>`);
+    }
     if (T === 'eraser' && st.hover) o.push(`<circle cx="${st.hover.x}" cy="${st.hover.y}" r="${st.eraserW / 2}" fill="none" stroke="#ff4d4d" stroke-width="${k}"/>`);
     if (st.marquee) {
       const m = st.marquee;
@@ -2165,7 +2355,7 @@ export function initCorel({ onFold } = {}) {
     w.focus();
     setTimeout(() => w.print(), 300);
   }
-  async function publishPDF() {
+  async function publishPDF(ext = 'pdf') {
     try {
       msg('Making the PDF…');
       const { PDFDocument, rgb, StandardFonts, degrees } = await import('pdf-lib');
@@ -2186,8 +2376,8 @@ export function initCorel({ onFold } = {}) {
         const lt = LINE_TYPES[z.line];
         page.drawSvgPath(toD(z), { x: 0, y: H, scale: K2, borderColor: col(z.color || lt.color), borderWidth: z.pen || 0.25, ...(lt.dash ? { borderDashArray: lt.dash } : {}), ...(z.fill && z.closed ? { color: col(z.fill) } : {}) });
       }
-      download(new Blob([await doc.save()], { type: 'application/pdf' }), `${exportName()}.pdf`);
-      msg('PDF ready (page size, mm accurate).');
+      download(new Blob([await doc.save()], { type: ext === 'ai' ? 'application/illustrator' : 'application/pdf' }), `${exportName()}.${ext}`);
+      msg(ext === 'ai' ? 'AI file ready (PDF-compatible, the way Illustrator saves it): opens in Illustrator and CorelDRAW X7.' : 'PDF ready (page size, mm accurate).');
     } catch (e) { msg('Could not make the PDF: ' + e.message, 'err'); console.error(e); }
   }
   function fullPreview(selOnly) {
