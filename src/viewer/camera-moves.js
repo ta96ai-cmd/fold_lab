@@ -6,6 +6,10 @@ const lerp = (a, b, k) => a.map((v, i) => v + (b[i] - v) * k);
 const around = (a, y, r) => [Math.sin(a) * r, y, Math.cos(a) * r];
 
 export const CAMERA_MOVES = {
+  still: {
+    label: 'Still camera',
+    at: (t, R) => around(0.4, R * 0.75, R * 2.7),
+  },
   orbit: {
     label: 'Showcase orbit',
     at: (t, R) => around(0.6 + 2 * Math.PI * t, R * 0.9, R * 2.7),

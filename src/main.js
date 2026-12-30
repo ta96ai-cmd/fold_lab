@@ -1,6 +1,6 @@
 import './styles.css';
 import { buildModel, defaultRole } from './engine/fold-engine.js';
-import { anglesAt } from './engine/fold-animation.js';
+import { anglesAt, foldStage, BOX_ACTIONS } from './engine/fold-animation.js';
 import { presetAngles, findLid, lidSwing } from './engine/presets.js';
 import { SAMPLE_SVG } from './engine/sample-dieline.js';
 import { extractStrokes, toSegments, toHex } from './svg/parse-svg.js';
@@ -22,7 +22,7 @@ import { pdfToDielineSVG } from './svg/parse-pdf.js';
 
 const $ = id => document.getElementById(id);
 const state = {
-  name: '', svg: '', items: [], artboard: null, colors: [], model: null, angles: [], flip: false, move: 'orbit',
+  name: '', svg: '', items: [], artboard: null, colors: [], model: null, angles: [], flip: false, move: 'orbit', action: 'closed',
   art: { exterior: null, interior: null, extName: '', intName: '', extBlob: null, intBlob: null, intInside: true },
 };
 const viewer = createViewer($('view'));
@@ -176,6 +176,11 @@ for (const [key, mv] of Object.entries(CAMERA_MOVES)) {
   b.className = 'btn move' + (key === state.move ? ' sel' : ''); b.dataset.move = key; b.textContent = mv.label;
   $('moves').appendChild(b);
 }
+for (const [key, a] of Object.entries(BOX_ACTIONS)) {
+  const b = document.createElement('button');
+  b.className = 'btn act' + (key === state.action ? ' sel' : ''); b.dataset.act = key; b.textContent = a.label;
+  $('boxActs').appendChild(b);
+}
 const setLid = t => {
   const lid = $('lidMove').checked && state.model ? findLid(state.model) : null;
   if (!lid) return;
@@ -183,25 +188,65 @@ const setLid = t => {
   state.angles[lid.lid.id] = s.lid; lid.tucks.forEach(k => (state.angles[k.id] = s.tuck));
   applyAngles({ recenter: false });
 };
-/** Fold to the closed box (animated) unless it's already closed. */
-function ensureClosed(then) {
+const isFolding = () => ['fold', 'unfold', 'both'].includes(state.action);
+/** What the box does at progress t of the current shot. Returns a function (t) => framing radius (or nothing). */
+function boxShot(tall = false) {
+  const wide = tall ? 1.3 : 1; // vertical videos are narrow: leave more room at the sides
+  if (state.action === 'closed') {
+    if (!tall || findLid(state.model)) return setLid; // the open lid already gives the shot extra room
+    const R = viewer.moveRadius() * wide; return () => R;
+  }
+  if (state.action === 'keep') { const R = viewer.moveRadius() * wide; return () => R; }
+  const m = state.model, flat = m.hinges.map(() => 0), closed = presetAngles(m, 'closed'), now = state.angles;
+  const radius = a => { state.angles = a; applyAngles(); return viewer.moveRadius(); };
+  const R0 = radius(flat) * wide, R1 = radius(closed) * wide; // the camera moves in as the sheet becomes a smaller box
+  state.angles = now; applyAngles();
+  const { action } = state;
+  return t => {
+    const { k, folding } = foldStage(action, t);
+    state.angles = anglesAt(m.hinges, folding ? flat : closed, folding ? closed : flat, k, folding); applyAngles();
+    const s = k * k * (3 - 2 * k), done = folding ? s : 1 - s;
+    return R0 + (R1 - R0) * done;
+  };
+}
+function syncFoldSlider() { // the big slider and button follow the box after a shot
+  const closed = presetAngles(state.model, 'closed'), sum = a => a.reduce((s, v) => s + Math.abs(v), 0);
+  const all = Math.round(90 * Math.min(1, sum(state.angles) / (sum(closed) || 1)));
+  $('all').value = all; $('allv').textContent = all + '°'; $('anim').textContent = all > 80 ? 'Unfold box' : 'Fold box';
+}
+/** Get the box ready for the shot: only "Stay closed" needs it folded first (animated). */
+function prepareBox(then) {
+  if (state.action !== 'closed') return then();
   const closed = presetAngles(state.model, 'closed');
   if (state.angles.every((a, i) => Math.abs(a - closed[i]) < 0.5)) return then();
   animateTo(closed, () => { $('all').value = 90; $('allv').textContent = '90°'; $('anim').textContent = 'Unfold box'; then(); });
 }
-document.querySelectorAll('[data-move]').forEach(b => (b.onclick = () => {
-  state.move = b.dataset.move;
-  document.querySelectorAll('.move').forEach(x => x.classList.toggle('sel', x === b));
+function previewShot() {
+  if (job) return; // a video is being made
+  const mark = (cls, fn) => document.querySelectorAll('.move').forEach(x => x.classList.toggle(cls, fn(x)));
+  mark('sel', x => x.dataset.move === state.move);
+  document.querySelectorAll('.act').forEach(x => x.classList.toggle('sel', x.dataset.act === state.action));
+  $('lidMove').disabled = state.action !== 'closed'; // the lid only swings on a closed box
   if (!state.model) return;
-  ensureClosed(() => {
-    document.querySelectorAll('.move').forEach(x => x.classList.toggle('on', x === b));
-    setLid(0.5); // frame the shot around the fully open lid, so it never leaves the picture
-    viewer.playMove(b.dataset.move, {
+  stopAll();
+  prepareBox(() => {
+    mark('on', x => x.dataset.move === state.move);
+    const frame = boxShot(), folding = isFolding();
+    frame(folding ? 0 : 0.5); // lid: frame the shot around the fully open lid, so it never leaves the picture
+    viewer.playMove(state.move, {
       duration: 6500,
-      onFrame: setLid,
-      onEnd: () => { document.querySelectorAll('.move').forEach(x => x.classList.remove('on')); syncHingeUI(); },
+      onFrame: frame,
+      onEnd: () => { mark('on', () => false); syncHingeUI(); if (folding) syncFoldSlider(); },
     });
   });
+}
+document.querySelectorAll('[data-move]').forEach(b => (b.onclick = () => { if (job) return; state.move = b.dataset.move; previewShot(); }));
+document.querySelectorAll('[data-act]').forEach(b => (b.onclick = () => {
+  if (job) return;
+  state.action = b.dataset.act;
+  // folding is hard to follow from behind: start from the still camera, any other move can be picked after
+  if (isFolding() && ['orbit', 'cornerTour', 'fullInspection', 'turntable', 'reverseOrbit', 'quickSpin', 'spiralRise'].includes(state.move)) state.move = 'still';
+  previewShot();
 }));
 $('view').addEventListener('pointerdown', () => viewer.playing && viewer.stopMove());
 
@@ -260,15 +305,15 @@ let job = null;
 $('saveVid').onclick = () => {
   if (!state.model || job) return;
   stopAll();
-  ensureClosed(async () => {
+  prepareBox(async () => {
     job = { cancelled: false };
     const sz = VIDEO_SIZES[$('vidSize').value], fps = +$('vidFps').value, seconds = +$('vidLen').value;
     const before = state.angles.slice();
     $('prog').hidden = false; $('saveVid').disabled = true;
-    const progress = k => { $('progBar').style.width = (k * 100).toFixed(1) + '%'; $('progTxt').textContent = `Rendering ${Math.round(k * 100)}% · ${CAMERA_MOVES[state.move].label}`; };
+    const progress = k => { $('progBar').style.width = (k * 100).toFixed(1) + '%'; $('progTxt').textContent = `Rendering ${Math.round(k * 100)}% · ${isFolding() ? BOX_ACTIONS[state.action].label + ', ' : ''}${CAMERA_MOVES[state.move].label}`; };
     try {
-      const blob = await exportVideo(viewer, { move: state.move, w: sz.w, h: sz.h, fps, seconds, setFrame: setLid, onProgress: progress, signal: job });
-      download(blob, `${safeName(state.name)}_${state.move}_${sz.w}x${sz.h}_${fps}fps.mp4`);
+      const blob = await exportVideo(viewer, { move: state.move, w: sz.w, h: sz.h, fps, seconds, setFrame: boxShot(sz.h > sz.w), onProgress: progress, signal: job });
+      download(blob, `${safeName(state.name)}_${isFolding() ? state.action + '_' : ''}${state.move}_${sz.w}x${sz.h}_${fps}fps.mp4`);
       $('progTxt').textContent = `Done · ${(blob.size / 1048576).toFixed(1)} MB`;
     } catch (e) {
       if (e.message === 'cancelled') $('progTxt').textContent = 'Cancelled';
@@ -373,9 +418,26 @@ const readFile = async f => {
   if (/\.(pdf|ai)$/i.test(f.name) || f.type === 'application/pdf') {
     showMsg(`Reading ${f.name}…`, 'warn');
     try {
-      const { svg, pages } = await pdfToDielineSVG(await f.arrayBuffer(), f.name);
-      if (loadSVG(svg, f.name.replace(/\.(pdf|ai)$/i, '') + ' (from PDF).svg') && pages > 1)
-        showMsg(`${f.name} has ${pages} pages; only page 1 was used.`, 'warn');
+      const { svg, pages, page, traced, artwork } = await pdfToDielineSVG(await f.arrayBuffer(), f.name, { assemble: true });
+      const base = f.name.replace(/\.(pdf|ai)$/i, ''), bag = traced?.kind === 'bag';
+      if (!loadSVG(svg, base + (bag ? ' (paper bag).svg' : traced ? ' (traced from picture).svg' : ' (from PDF).svg'))) return;
+      if (artwork) { // printed pattern: not part of the dieline, but it can be changed back in the colour list
+        for (const c of state.colors) if (artwork.colours.includes(toHex(c.rgb))) c.role = 'ignore';
+        renderColors(); rebuild();
+      }
+      const canvas = (traced || artwork)?.canvas;
+      if (canvas) { // the page is also the artwork
+        Object.assign(state.art, { exterior: canvas, extName: f.name, extBlob: await canvasBlob(canvas) });
+        applyArt();
+      }
+      if (traced && state.model) {
+        animateTo(presetAngles(state.model, 'closed'), () => { $('all').value = 90; $('allv').textContent = '90°'; $('anim').textContent = 'Unfold box'; });
+        const size = traced.size.join(' × ');
+        showMsg(bag
+          ? `Paper bag, ${size} mm. ${traced.half ? 'The PDF has half the bag (one front and one side), so it was used twice to make the whole bag.' : ''}`
+          : `${f.name} is a picture, so the box was traced from it: about ${size} mm. Check the folds. For 3D preview only, not for making a die.`, 'warn');
+      } else if (artwork && state.model && state.model.stats.hinges) showMsg('The printed pattern was left out of the dieline and used as artwork. If lines are missing, change their colour from Ignore in “SVG line colours”.', 'warn');
+      else if (pages > 1 && state.model) showMsg(`${f.name} has ${pages} pages; only page ${page} was used.`, 'warn');
     } catch (e) { showMsg(e.message, 'err'); console.error(e); }
     return;
   }

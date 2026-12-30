@@ -15,7 +15,7 @@ async function pickCodec(w, h, fps, bitrate) {
 }
 
 /**
- * viewer: from createViewer. move: camera move name. setFrame(t): updates the box (e.g. lid) for progress t.
+ * viewer: from createViewer. move: camera move name. setFrame(t): updates the box (lid, folding) for progress t; it may return a framing radius.
  * onProgress(0..1). signal: { cancelled } to stop early.
  */
 export async function exportVideo(viewer, { move, w, h, fps = 60, seconds = 6.5, setFrame, onProgress, signal = {} }) {
@@ -36,8 +36,8 @@ export async function exportVideo(viewer, { move, w, h, fps = 60, seconds = 6.5,
     for (const f of frames) {
       if (signal.cancelled) throw new Error('cancelled');
       if (failure) throw failure;
-      setFrame && setFrame(f.t);
-      viewer.placeCamera(move, f.t, R);
+      const r = setFrame && setFrame(f.t);
+      viewer.placeCamera(move, f.t, r || R);
       viewer.renderNow();
       const frame = new VideoFrame(canvas, { timestamp: f.us, duration: Math.round(1e6 / fps) });
       encoder.encode(frame, { keyFrame: f.i % (fps * 2) === 0 });

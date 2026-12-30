@@ -76,7 +76,9 @@ export function createViewer(container) {
       const f = m.faces[fid];
       const shape = new THREE.Shape(f.poly.map(p => new THREE.Vector2(p.x, p.y)));
       const panel = new THREE.Group();
-      panel.position.z = -levels.indexOf(Math.round(f.area / (m.diag * m.diag) * 1e4)) * thick * 1.05;
+      const level = q => levels.indexOf(Math.round(q.area / (m.diag * m.diag) * 1e4)) * thick * 1.05;
+      const hem = m.hinges.find(h => h.child === fid && h.role === 'hem'); // folded right over: lies against the inside of its own panel
+      panel.position.z = hem ? level(m.faces[hem.parent]) + thick * 0.05 : -level(f);
       const outer = new THREE.ShapeGeometry(shape); uvFor(outer, false);
       const inner = flipFace(new THREE.ShapeGeometry(shape)); uvFor(inner, true);
       const edge = sideWalls(new THREE.ExtrudeGeometry(shape, { depth: thick, bevelEnabled: false, curveSegments: 4 }));
@@ -140,7 +142,7 @@ export function createViewer(container) {
     camera.position.set(d * 0.35, d * 0.25, d * 1.05); controls.target.set(0, 0, 0); controls.update();
   }
 
-  /** Play a camera move. onFrame(t) runs every frame (e.g. to swing the lid). */
+  /** Play a camera move. onFrame(t) runs every frame (e.g. to swing the lid); it may return a framing radius. */
   function playMove(name, { duration = 6000, onFrame, onEnd } = {}) {
     if (!model) return;
     recenter();
@@ -202,8 +204,8 @@ export function createViewer(container) {
   const loop = now => {
     if (move) {
       const t = Math.min(1, (now - move.t0) / move.duration);
-      move.onFrame && move.onFrame(t);
-      placeCamera(move.name, t, move.R);
+      const r = move.onFrame && move.onFrame(t);
+      placeCamera(move.name, t, r || move.R);
       if (t >= 1) stopMove();
     } else controls.update();
     renderer.render(scene, camera);

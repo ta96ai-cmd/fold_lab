@@ -58,9 +58,12 @@
     <label class="chk"><input type="checkbox" id="flip"> Dieline is drawn from the inside (fold the other way)</label>
 
     <h2>4. Camera move</h2>
+    <div class="lbl2">What the box does</div>
+    <div class="moves" id="boxActs"></div>
+    <div class="lbl2" style="margin-top:12px">What the camera does</div>
     <div class="moves" id="moves"></div>
     <label class="chk"><input type="checkbox" id="lidMove" checked> Open &amp; close the lid during the move</label>
-    <div class="hint">Click a move to preview it. The selected move is used for video export. Click the canvas to stop.</div>
+    <div class="hint">Click any button to preview. Render MP4 below records both choices together. “As it is now” keeps the box flat, half or open, however you set it. Click the canvas to stop.</div>
 
     <h2>5. Export</h2>
     <div class="exp">
@@ -71,7 +74,7 @@
       <div class="lbl2" style="margin-top:14px">Files</div>
       <div class="row tight"><button class="btn" id="saveSvg">Dieline SVG</button><button class="btn" id="saveGlb">3D model (.glb)</button></div>
       <div class="hint">The .glb is the box as it's folded now, at real size, with artwork. Open it in Blender: File → Import → glTF 2.0.</div>
-      <div class="lbl2" style="margin-top:14px">Video (selected move)</div>
+      <div class="lbl2" style="margin-top:14px">Video (box + camera as chosen in step 4)</div>
       <div class="row tight"><select id="vidSize"></select><select id="vidLen"><option value="5">5 s</option><option value="6.5" selected>6.5 s</option><option value="10">10 s</option></select></div>
       <div class="row tight"><select id="vidFps"><option value="60" selected>60 fps</option><option value="30">30 fps</option></select><button class="btn primary" id="saveVid">Render MP4</button></div>
       <div class="prog" id="prog" hidden><div class="bar"><i id="progBar"></i></div><div class="row tight"><span id="progTxt" class="stats"></span><button class="btn" id="cancelVid">Cancel</button></div></div>

@@ -1745,9 +1745,10 @@ export function initCorel({ onFold } = {}) {
       let list, extra = '';
       if (/\.(pdf|ai)$/.test(n) || f.type === 'application/pdf') {
         msg(`Reading ${f.name}…`);
-        const { svg: text, pages } = await pdfToDielineSVG(await f.arrayBuffer(), f.name);
+        const { svg: text, pages, page, traced } = await pdfToDielineSVG(await f.arrayBuffer(), f.name);
         list = importSVG(text, D.active);
-        if (pages > 1) extra = ` Only page 1 of ${pages} was used.`;
+        if (traced) extra = ' Traced from a picture: check every line, not for making a die.';
+        else if (pages > 1) extra = ` Only page ${page} of ${pages} was used.`;
       } else if (n.endsWith('.svg') || f.type === 'image/svg+xml') list = importSVG(await f.text(), D.active);
       else if (n.endsWith('.dxf')) list = importDXF(await f.text(), D.active);
       else if (/\.(plt|hpgl)$/.test(n)) {

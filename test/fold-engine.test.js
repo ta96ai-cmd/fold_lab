@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildModel, defaultRole } from '../src/engine/fold-engine.js';
-import { anglesAt } from '../src/engine/fold-animation.js';
+import { anglesAt, foldStage } from '../src/engine/fold-animation.js';
 
 // Straight-line reverse tuck end box (same layout as the sample, curves replaced by corners).
 // SVG coordinates (y down) are flipped to y-up for the engine.
@@ -114,8 +114,8 @@ test('camera moves give finite positions outside the box', () => {
 
 import { frameTimes, VIDEO_SIZES, IMAGE_SIZES } from '../src/export/sizes.js';
 
-test('all 19 camera moves keep the camera at a safe distance', () => {
-  assert.equal(Object.keys(CAMERA_MOVES).length, 19);
+test('all 20 camera moves keep the camera at a safe distance', () => {
+  assert.equal(Object.keys(CAMERA_MOVES).length, 20);
   for (const [name, mv] of Object.entries(CAMERA_MOVES)) for (let i = 0; i <= 40; i++) {
     const p = mv.at(i / 40, 100);
     assert.ok(p.every(Number.isFinite), name);
@@ -190,4 +190,12 @@ test('auto folds: every panel outlined as its own rectangle, no fold lines marke
   const pts = foldedPoints(m, 90);
   const span = k => Math.max(...pts.map(p => p[k])) - Math.min(...pts.map(p => p[k]));
   assert.ok(Math.abs(span('x') - 50.8) < 0.01 && Math.abs(span('y') - 108) < 0.01 && Math.abs(span('z') - 38.1) < 0.01);
+});
+
+test('fold, unfold and fold + unfold shots start and end in the right state', () => {
+  const hinges = [{ id: 0, depth: 1 }, { id: 1, depth: 2 }], flat = [0, 0], closed = [90, 92];
+  const at = (a, t) => { const { k, folding } = foldStage(a, t); return anglesAt(hinges, folding ? flat : closed, folding ? closed : flat, k, folding); };
+  assert.deepEqual([at('fold', 0), at('fold', 1)], [flat, closed]);
+  assert.deepEqual([at('unfold', 0), at('unfold', 1)], [closed, flat]);
+  assert.deepEqual([at('both', 0), at('both', 0.499), at('both', 0.5), at('both', 1)], [flat, closed, closed, flat]);
 });

@@ -2,6 +2,9 @@
 // and converts them to a clean dieline SVG (stroke colours kept, so cut/crease mapping works).
 // Fills, text and images are ignored: only stroked paths become lines.
 
+import { pictureToDielineSVG } from './trace-picture.js';
+import { artworkColours, findBag, bagToSVG } from './paper-bag.js';
+
 let pdfjsPromise = null;
 export async function loadPdfjs() {
   // Loaded only when a PDF is opened. Running the worker on the main thread keeps
@@ -111,6 +114,45 @@ export function strokesFromOperatorList(OPS, ol, viewTransform, isGuideLayer = (
   return out;
 }
 
+/** Draw a page on a canvas. Lines in the `hide` colours (hex) are left out, so the dieline isn't printed on the box. */
+async function renderPage(page, scale, hide = []) {
+  const vp = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(vp.width); canvas.height = Math.round(vp.height);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const off = new Set(hide.map(h => h.toLowerCase())), stroke = ctx.stroke;
+  ctx.stroke = function (...a) { if (!off.has(String(this.strokeStyle).toLowerCase())) stroke.apply(this, a); };
+  await page.render({ canvasContext: ctx, viewport: vp }).promise;
+  delete ctx.stroke;
+  return canvas;
+}
+
+/** Bag lines + the page's own artwork laid out on the full bag sheet. */
+async function assembleBag(page, bag, note) {
+  const { svg, w, h, copies } = bagToSVG(bag, note), mm = 25.4 / 72;
+  const k = 6144 / Math.max(w, h); // pixels per mm
+  const src = await renderPage(page, k * mm, bag.colours.map(c => hex(c.split(',').map(Number))));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(w * k); canvas.height = Math.round(h * k);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  for (const c of copies) {
+    const cw = (c.x1 - c.x0) * k, ch = (c.y1 - c.y0) * k;
+    ctx.drawImage(src, c.x0 * k, c.y0 * k, cw, ch, (c.x0 + c.dx) * k, (c.y0 + c.dy) * k, cw, ch);
+  }
+  return { svg, canvas, size: bag.size.map(v => Math.round(v)), kind: 'bag', half: bag.half };
+}
+
+/** Render a page and trace the carton in it. Returns { svg, canvas, size } or null. */
+async function tracePage(page, note) {
+  if (typeof document === 'undefined') return null; // tests
+  const base = page.getViewport({ scale: 1 });
+  const canvas = await renderPage(page, 4096 / Math.max(base.width, base.height));
+  const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height), mm = 25.4 / 72;
+  const r = pictureToDielineSVG(data, canvas.width, canvas.height, base.width * mm, base.height * mm, note);
+  return r && { ...r, canvas };
+}
+
 const hex = c => '#' + c.map(v => Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0')).join('').toUpperCase();
 
 /** Convert stroke items (points, y down) to an SVG string in mm. */
@@ -126,8 +168,12 @@ export function strokesToSVG(strokes, w, h, note = '') {
   ].join('\n');
 }
 
-/** PDF / AI file bytes -> { svg, strokes, pages } (page 1 only). */
-export async function pdfToDielineSVG(bytes, name = 'file.pdf') {
+/**
+ * PDF / AI file bytes -> { svg, strokes, pages, page, traced?, artwork? }.
+ * assemble (3D Fold): build a whole paper bag when the page is one, and return the page's artwork
+ * when printed patterns were separated from the dieline.
+ */
+export async function pdfToDielineSVG(bytes, name = 'file.pdf', { assemble = false } = {}) {
   const pdfjs = await loadPdfjs();
   let doc;
   try {
@@ -135,12 +181,39 @@ export async function pdfToDielineSVG(bytes, name = 'file.pdf') {
   } catch (e) {
     throw new Error(`${name} couldn't be read as a PDF. If it's an Illustrator file, save it with "Create PDF Compatible File" on, or export as PDF or SVG.`);
   }
-  const page = await doc.getPage(1);
-  const vp = page.getViewport({ scale: 1 });
-  const ol = await page.getOperatorList();
   let cfg = null; try { cfg = await doc.getOptionalContentConfig(); } catch { /* no layers */ }
   const isGuide = id => { try { return /bleed|safe|dimension|label|guide|artwork|text/i.test(cfg?.getGroup(id)?.name || ''); } catch { return false; } };
-  const strokes = strokesFromOperatorList(pdfjs.OPS, ol, vp.transform, isGuide);
-  if (!strokes.length) throw new Error(`No stroked lines found on page 1 of ${name}. The dieline may be a filled shape or an image; export it with the cut and crease lines as strokes.`);
-  return { svg: strokesToSVG(strokes, vp.width, vp.height, `Converted from ${name} (page 1 of ${doc.numPages}) by REA Fold Lab`), strokes, pages: doc.numPages };
+  const O = pdfjs.OPS, found = { shapes: 0, images: 0, text: 0 };
+  let skipped = null; // lines that exist only on layers named artwork, guide, text...
+  for (let n = 1; n <= Math.min(doc.numPages, 20); n++) {
+    const page = await doc.getPage(n);
+    const vp = page.getViewport({ scale: 1 });
+    const ol = await page.getOperatorList();
+    const result = strokes => ({ svg: strokesToSVG(strokes, vp.width, vp.height, `Converted from ${name} (page ${n} of ${doc.numPages}) by Fold Lab`), strokes, pages: doc.numPages, page: n });
+    const strokes = strokesFromOperatorList(O, ol, vp.transform, isGuide);
+    if (strokes.length && assemble && typeof document !== 'undefined') {
+      const bag = findBag(strokes);
+      if (bag) { const t = await assembleBag(page, bag, `Paper bag built from ${name} (page ${n}) by Fold Lab. For 3D preview.`); return { ...result(strokes), svg: t.svg, traced: t }; }
+      const art = artworkColours(strokes);
+      if (art.size) {
+        const used = [...new Set(strokes.map(s => s.rgb.join(',')))].filter(c => !art.has(c)), hx = c => hex(c.split(',').map(Number));
+        const canvas = await renderPage(page, 4096 / Math.max(vp.width, vp.height), used.map(hx));
+        return { ...result(strokes), artwork: { canvas, colours: [...art].map(hx) } };
+      }
+    }
+    if (strokes.length) return result(strokes);
+    const all = strokesFromOperatorList(O, ol, vp.transform);
+    if (all.length && !skipped) skipped = result(all);
+    for (const fn of ol.fnArray) {
+      if (fn === O.fill || fn === O.eoFill) found.shapes++;
+      else if (fn === O.paintImageXObject || fn === O.paintInlineImageXObject || fn === O.paintImageMaskXObject) found.images++;
+      else if (fn === O.showText) found.text++;
+    }
+  }
+  if (skipped) return skipped;
+  for (let n = 1; n <= Math.min(doc.numPages, 5); n++) { // picture only: trace the box shape
+    const t = await tracePage(await doc.getPage(n), `Traced from the picture in ${name} (page ${n}) by Fold Lab. For 3D preview only, not for making a die.`);
+    if (t) return { svg: t.svg, strokes: [], pages: doc.numPages, page: n, traced: { canvas: t.canvas, size: t.size } };
+  }
+  throw new Error(`No cut or crease lines in ${name}. It contains ${found.shapes} filled shapes, ${found.images} images and ${found.text} text items, but no outlines, and no flat four-panel box on a white page was recognised. If this is the printed design, load its dieline here and add the design as PNG/JPG under Artwork.`);
 }
